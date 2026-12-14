@@ -2,11 +2,16 @@ import cors from "cors";
 import express from "express";
 import helmet from "helmet";
 import { loadEnv, type Env } from "./config/env.js";
+import { checkDatabaseReady, type QueryExecutor } from "./db/pool.js";
+
+export interface AppDeps {
+  db?: QueryExecutor;
+}
 
 /**
  * Create and configure the Express API application.
  */
-export function createApp(env: Env = loadEnv()) {
+export function createApp(env: Env = loadEnv(), deps: AppDeps = {}) {
   const app = express();
 
   app.use(helmet());
@@ -23,6 +28,26 @@ export function createApp(env: Env = loadEnv()) {
       status: "ok",
       service: "prodvet-api",
       environment: env.NODE_ENV,
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  app.get("/health/ready", async (_req, res) => {
+    if (!deps.db) {
+      res.status(503).json({
+        status: "degraded",
+        service: "prodvet-api",
+        checks: { database: "unconfigured" },
+        timestamp: new Date().toISOString(),
+      });
+      return;
+    }
+
+    const dbReady = await checkDatabaseReady(deps.db);
+    res.status(dbReady ? 200 : 503).json({
+      status: dbReady ? "ok" : "degraded",
+      service: "prodvet-api",
+      checks: { database: dbReady ? "up" : "down" },
       timestamp: new Date().toISOString(),
     });
   });
