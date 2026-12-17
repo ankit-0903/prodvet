@@ -28,28 +28,31 @@ See [docs/architecture.md](docs/architecture.md) for the detailed system design 
 
 ## Tech Stack
 
-| Layer | Technology |
-| --- | --- |
-| **Frontend** | Next.js 15 (App Router), TypeScript, Tailwind CSS |
-| **API Gateway** | Node.js, Express, TypeScript, Zod, PostgreSQL (`pg`), Redis |
+| Layer               | Technology                                                          |
+| ------------------- | ------------------------------------------------------------------- |
+| **Frontend**        | Next.js 15 (App Router), TypeScript, Tailwind CSS                   |
+| **API Gateway**     | Node.js, Express, TypeScript, Zod, PostgreSQL (`pg`), Redis         |
 | **Scanner Workers** | Python 3.13, FastAPI, Pydantic v2, AST/Regex & Dependency Analyzers |
-| **Infrastructure** | Docker Compose, PostgreSQL 16, Redis 7, GitHub Actions CI |
+| **Infrastructure**  | Docker Compose, PostgreSQL 16, Redis 7, GitHub Actions CI           |
 
 ---
 
 ## Quick Start (Local Development)
 
 1. **Clone & configure environment**
+
    ```bash
    cp .env.example .env
    ```
 
 2. **Start PostgreSQL and Redis**
+
    ```bash
    docker compose up -d postgres redis
    ```
 
 3. **Run the API Gateway (`apps/api`)**
+
    ```bash
    cd apps/api
    npm install
@@ -57,6 +60,7 @@ See [docs/architecture.md](docs/architecture.md) for the detailed system design 
    ```
 
 4. **Run the Python Scanner Worker (`services/scanner`)**
+
    ```bash
    cd services/scanner
    python -m venv .venv
