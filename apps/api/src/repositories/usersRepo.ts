@@ -27,8 +27,7 @@ interface UserRow {
   updated_at: Date;
 }
 
-const USER_COLUMNS =
-  "id, github_id, username, email, avatar_url, created_at, updated_at";
+const USER_COLUMNS = "id, github_id, username, email, avatar_url, created_at, updated_at";
 
 function toUserRecord(row: UserRow): UserRecord {
   return {

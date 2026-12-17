@@ -7,9 +7,7 @@ import type { QueryExecutor } from "../src/db/pool.js";
 
 const tempDirs: string[] = [];
 
-async function createTempMigrationsDir(
-  files: Record<string, string>,
-): Promise<string> {
+async function createTempMigrationsDir(files: Record<string, string>): Promise<string> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "prodvet-migrations-"));
   tempDirs.push(dir);
   for (const [name, content] of Object.entries(files)) {

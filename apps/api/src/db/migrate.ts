@@ -58,9 +58,7 @@ export async function runMigrations(
     await db.query("BEGIN");
     try {
       await db.query(sql);
-      await db.query("INSERT INTO schema_migrations (filename) VALUES ($1)", [
-        filename,
-      ]);
+      await db.query("INSERT INTO schema_migrations (filename) VALUES ($1)", [filename]);
       await db.query("COMMIT");
       newlyApplied.push(filename);
     } catch (error) {
