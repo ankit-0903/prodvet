@@ -1,11 +1,15 @@
+import cookieParser from "cookie-parser";
 import cors from "cors";
 import express from "express";
 import helmet from "helmet";
 import { loadEnv, type Env } from "./config/env.js";
 import { checkDatabaseReady, type QueryExecutor } from "./db/pool.js";
+import { createAuthRouter } from "./routes/auth.js";
+import type { GitHubOAuthClient } from "./services/githubOAuth.js";
 
 export interface AppDeps {
   db?: QueryExecutor;
+  githubOAuth?: GitHubOAuthClient;
 }
 
 /**
@@ -21,6 +25,7 @@ export function createApp(env: Env = loadEnv(), deps: AppDeps = {}) {
       credentials: true,
     }),
   );
+  app.use(cookieParser());
   app.use(express.json({ limit: "1mb" }));
 
   app.get("/health", (_req, res) => {
@@ -51,6 +56,11 @@ export function createApp(env: Env = loadEnv(), deps: AppDeps = {}) {
       timestamp: new Date().toISOString(),
     });
   });
+
+  app.use(
+    "/api/auth",
+    createAuthRouter(env, { db: deps.db, githubOAuth: deps.githubOAuth }),
+  );
 
   return app;
 }
