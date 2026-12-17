@@ -1,6 +1,7 @@
 # Dependencies & build outputs
 node_modules/
 .next/
+next-env.d.ts
 dist/
 build/
 out/
