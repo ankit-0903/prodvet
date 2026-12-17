@@ -15,6 +15,7 @@ export interface UpsertGitHubUserInput {
   username: string;
   email: string | null;
   avatarUrl: string | null;
+  encryptedGithubToken?: string | null;
 }
 
 interface UserRow {
@@ -27,6 +28,7 @@ interface UserRow {
   updated_at: Date;
 }
 
+// Intentionally excludes encrypted_github_token so secrets never leak to API callers.
 const USER_COLUMNS = "id, github_id, username, email, avatar_url, created_at, updated_at";
 
 function toUserRecord(row: UserRow): UserRecord {
@@ -49,15 +51,25 @@ export async function upsertGitHubUser(
   input: UpsertGitHubUserInput,
 ): Promise<UserRecord> {
   const result = await db.query<UserRow>(
-    `INSERT INTO users (github_id, username, email, avatar_url)
-     VALUES ($1, $2, $3, $4)
+    `INSERT INTO users (github_id, username, email, avatar_url, encrypted_github_token)
+     VALUES ($1, $2, $3, $4, $5)
      ON CONFLICT (github_id) DO UPDATE SET
        username = EXCLUDED.username,
        email = EXCLUDED.email,
        avatar_url = EXCLUDED.avatar_url,
+       encrypted_github_token = COALESCE(
+         EXCLUDED.encrypted_github_token,
+         users.encrypted_github_token
+       ),
        updated_at = NOW()
      RETURNING ${USER_COLUMNS}`,
-    [input.githubId, input.username, input.email, input.avatarUrl],
+    [
+      input.githubId,
+      input.username,
+      input.email,
+      input.avatarUrl,
+      input.encryptedGithubToken ?? null,
+    ],
   );
   return toUserRecord(result.rows[0]);
 }
@@ -74,4 +86,18 @@ export async function findUserById(
     [userId],
   );
   return result.rows[0] ? toUserRecord(result.rows[0]) : null;
+}
+
+/**
+ * Fetch only the encrypted GitHub OAuth token for internal worker dispatch.
+ */
+export async function findEncryptedGitHubTokenByUserId(
+  db: QueryExecutor,
+  userId: string,
+): Promise<string | null> {
+  const result = await db.query<{ encrypted_github_token: string | null }>(
+    "SELECT encrypted_github_token FROM users WHERE id = $1",
+    [userId],
+  );
+  return result.rows[0]?.encrypted_github_token ?? null;
 }
