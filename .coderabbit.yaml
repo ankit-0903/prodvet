@@ -1,0 +1,30 @@
+language: en-US
+
+reviews:
+  profile: assertive
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  review_status: true
+  auto_review:
+    enabled: true
+    drafts: false
+  path_instructions:
+    - path: "apps/api/**"
+      instructions: >
+        Focus on authentication/authorization checks, parameterized SQL queries,
+        Zod input validation, secret/token handling, and error-handling edge cases.
+    - path: "services/scanner/**"
+      instructions: >
+        Focus on path-traversal safety, archive/timeout bounds, secret redaction
+        guarantees, AST rule accuracy, and pytest coverage.
+    - path: "apps/web/**"
+      instructions: >
+        Focus on TypeScript strictness, XSS safety, Next.js App Router patterns,
+        and proper loading/error/empty states.
+    - path: "db/migrations/**"
+      instructions: >
+        Check SQL constraints, foreign keys, indexes, and backward-compatible schema changes.
+
+chat:
+  auto_reply: true

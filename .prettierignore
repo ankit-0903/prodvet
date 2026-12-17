@@ -1,0 +1,9 @@
+node_modules
+.next
+dist
+build
+coverage
+.venv
+package-lock.json
+services/scanner
+db/migrations

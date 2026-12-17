@@ -2,7 +2,8 @@ export default function HomePage() {
   const checks = [
     {
       title: "Secrets & Env Leaks",
-      detail: "Detects committed .env files, hardcoded keys, and NEXT_PUBLIC_ secret leaks.",
+      detail:
+        "Detects committed .env files, hardcoded keys, and NEXT_PUBLIC_ secret leaks.",
     },
     {
       title: "Auth & RBAC Gaps",
