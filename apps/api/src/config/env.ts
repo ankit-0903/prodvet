@@ -25,6 +25,7 @@ const envSchema = z
       .string()
       .min(1)
       .default("postgresql://prodvet:prodvet@localhost:5432/prodvet"),
+    REDIS_URL: z.string().min(1).default("redis://localhost:6379"),
     SCANNER_SERVICE_URL: z.string().url().default("http://localhost:8001"),
     JWT_SECRET: z.string().min(16).optional(),
     TOKEN_ENCRYPTION_KEY: z.string().min(16).optional(),

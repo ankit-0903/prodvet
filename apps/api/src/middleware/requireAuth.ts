@@ -25,11 +25,27 @@ export function getSessionUserFromRequest(
 }
 
 /**
+ * Express middleware that populates req.user when a valid session cookie is
+ * present, without rejecting anonymous requests.
+ */
+export function createOptionalAuth(jwtSecret: string): RequestHandler {
+  return (req: AuthenticatedRequest, _res: Response, next: NextFunction) => {
+    if (!req.user) {
+      const user = getSessionUserFromRequest(req, jwtSecret);
+      if (user) {
+        req.user = user;
+      }
+    }
+    next();
+  };
+}
+
+/**
  * Express middleware that rejects unauthenticated requests with 401.
  */
 export function createRequireAuth(jwtSecret: string): RequestHandler {
   return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
-    const user = getSessionUserFromRequest(req, jwtSecret);
+    const user = req.user ?? getSessionUserFromRequest(req, jwtSecret);
     if (!user) {
       res.status(401).json({
         error: "unauthorized",
