@@ -9,7 +9,11 @@ import {
   listRepositoriesByUser,
   upsertRepository,
 } from "../src/repositories/repositoriesRepo.js";
-import { findUserById, upsertGitHubUser } from "../src/repositories/usersRepo.js";
+import {
+  findEncryptedGitHubTokenByUserId,
+  findUserById,
+  upsertGitHubUser,
+} from "../src/repositories/usersRepo.js";
 
 function createSpyDb(rows: unknown[] = []) {
   const calls: Array<{ text: string; params?: readonly unknown[] }> = [];
@@ -49,12 +53,18 @@ describe("usersRepo", () => {
       "ankit-0903",
       "ankit@example.com",
       "https://avatars.example.com/1",
+      null,
     ]);
     expect(user).toMatchObject({
       id: "u-1",
       githubId: 116156711,
       username: "ankit-0903",
     });
+  });
+
+  it("fetches encrypted GitHub token separately from public user fields", async () => {
+    const { db } = createSpyDb([{ encrypted_github_token: "iv:tag:cipher" }]);
+    expect(await findEncryptedGitHubTokenByUserId(db, "u-1")).toBe("iv:tag:cipher");
   });
 
   it("returns null when findUserById has no rows", async () => {
