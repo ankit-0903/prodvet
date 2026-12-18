@@ -1,9 +1,10 @@
 import crypto from "node:crypto";
 import { Router } from "express";
-import { rateLimit } from "express-rate-limit";
 import { z } from "zod";
 import type { Env } from "../config/env.js";
 import type { QueryExecutor } from "../db/pool.js";
+import type { RedisExecutor } from "../db/redis.js";
+import { createRateLimiter } from "../middleware/rateLimit.js";
 import {
   createRequireAuth,
   getSessionUserFromRequest,
@@ -32,6 +33,7 @@ const callbackQuerySchema = z.object({
 
 export interface AuthRouterDeps {
   db?: QueryExecutor;
+  redis?: RedisExecutor;
   githubOAuth?: GitHubOAuthClient;
 }
 
@@ -43,15 +45,12 @@ export function createAuthRouter(env: Env, deps: AuthRouterDeps = {}): Router {
   const requireAuth = createRequireAuth(env.JWT_SECRET);
   const githubOAuth = deps.githubOAuth ?? createGitHubOAuthClient(env);
 
-  const authRateLimiter = rateLimit({
+  const authRateLimiter = createRateLimiter({
+    redis: deps.redis,
+    prefix: "prodvet:rl:auth:",
     windowMs: 15 * 60 * 1000,
     limit: 60,
-    standardHeaders: "draft-7",
-    legacyHeaders: false,
-    message: {
-      error: "rate_limited",
-      message: "Too many authentication requests, please try again later.",
-    },
+    message: "Too many authentication requests, please try again later.",
   });
 
   router.use(authRateLimiter);

@@ -5,12 +5,14 @@ import express, { type NextFunction, type Request, type Response } from "express
 import helmet from "helmet";
 import { loadEnv, type Env } from "./config/env.js";
 import { checkDatabaseReady, type QueryExecutor } from "./db/pool.js";
+import { checkRedisReady, type RedisExecutor } from "./db/redis.js";
 import { createAuthRouter } from "./routes/auth.js";
 import type { GitHubOAuthClient } from "./services/githubOAuth.js";
 import { SESSION_COOKIE_NAME } from "./utils/jwt.js";
 
 export interface AppDeps {
   db?: QueryExecutor;
+  redis?: RedisExecutor;
   githubOAuth?: GitHubOAuthClient;
 }
 
@@ -63,21 +65,21 @@ export function createApp(env: Env = loadEnv(), deps: AppDeps = {}) {
   });
 
   app.get("/health/ready", async (_req, res) => {
-    if (!deps.db) {
-      res.status(503).json({
-        status: "degraded",
-        service: "prodvet-api",
-        checks: { database: "unconfigured" },
-        timestamp: new Date().toISOString(),
-      });
-      return;
-    }
+    const [dbReady, redisReady] = await Promise.all([
+      deps.db ? checkDatabaseReady(deps.db) : Promise.resolve(null),
+      deps.redis ? checkRedisReady(deps.redis) : Promise.resolve(null),
+    ]);
 
-    const dbReady = await checkDatabaseReady(deps.db);
-    res.status(dbReady ? 200 : 503).json({
-      status: dbReady ? "ok" : "degraded",
+    const checks = {
+      database: dbReady === null ? "unconfigured" : dbReady ? "up" : "down",
+      redis: redisReady === null ? "unconfigured" : redisReady ? "up" : "down",
+    };
+
+    const allReady = dbReady === true && redisReady === true;
+    res.status(allReady ? 200 : 503).json({
+      status: allReady ? "ok" : "degraded",
       service: "prodvet-api",
-      checks: { database: dbReady ? "up" : "down" },
+      checks,
       timestamp: new Date().toISOString(),
     });
   });
@@ -88,7 +90,11 @@ export function createApp(env: Env = loadEnv(), deps: AppDeps = {}) {
 
   app.use(
     "/api/auth",
-    createAuthRouter(env, { db: deps.db, githubOAuth: deps.githubOAuth }),
+    createAuthRouter(env, {
+      db: deps.db,
+      redis: deps.redis,
+      githubOAuth: deps.githubOAuth,
+    }),
   );
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
