@@ -21,6 +21,7 @@ export function createRedisClient(redisUrl: string): Redis {
   return new Redis(redisUrl, {
     maxRetriesPerRequest: 2,
     connectTimeout: 5_000,
+    commandTimeout: 3_000,
     lazyConnect: true,
   });
 }

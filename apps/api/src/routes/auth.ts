@@ -6,6 +6,7 @@ import type { QueryExecutor } from "../db/pool.js";
 import type { RedisExecutor } from "../db/redis.js";
 import { createRateLimiter } from "../middleware/rateLimit.js";
 import {
+  createOptionalAuth,
   createRequireAuth,
   getSessionUserFromRequest,
   type AuthenticatedRequest,
@@ -53,6 +54,7 @@ export function createAuthRouter(env: Env, deps: AuthRouterDeps = {}): Router {
     message: "Too many authentication requests, please try again later.",
   });
 
+  router.use(createOptionalAuth(env.JWT_SECRET));
   router.use(authRateLimiter);
 
   router.get("/github", (_req, res) => {

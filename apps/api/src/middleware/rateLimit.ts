@@ -13,28 +13,35 @@ import type { AuthenticatedRequest } from "./requireAuth.js";
 
 /**
  * Atomic Redis Lua script implementing a sliding-window sorted set counter.
- * Removes expired hits, inserts the current timestamped hit, counts hits in the
- * window, and computes exact window reset time in a single atomic round-trip.
+ * Removes expired hits, inserts new hits only while under the configured limit
+ * (so rejected retries do not extend lockouts), and returns the exact timestamp
+ * at which capacity becomes available again.
  */
 export const SLIDING_WINDOW_INCREMENT_LUA = `
 local key = KEYS[1]
 local now = tonumber(ARGV[1])
 local window_ms = tonumber(ARGV[2])
 local member = ARGV[3]
+local limit = tonumber(ARGV[4])
 local window_start = now - window_ms
 
 redis.call('ZREMRANGEBYSCORE', key, '-inf', window_start)
-redis.call('ZADD', key, now, member)
-local count = redis.call('ZCARD', key)
-local oldest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
-redis.call('PEXPIRE', key, window_ms)
+local current_count = redis.call('ZCARD', key)
 
-local oldest_score = now
-if oldest[2] then
-  oldest_score = tonumber(oldest[2])
+if current_count < limit then
+  redis.call('ZADD', key, now, member)
+  current_count = current_count + 1
+  redis.call('PEXPIRE', key, window_ms)
+  local oldest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
+  local oldest_score = oldest[2] and tonumber(oldest[2]) or now
+  return { current_count, oldest_score + window_ms }
 end
 
-return { count, oldest_score + window_ms }
+redis.call('PEXPIRE', key, window_ms)
+local release_idx = current_count - limit
+local release_entry = redis.call('ZRANGE', key, release_idx, release_idx, 'WITHSCORES')
+local release_score = release_entry[2] and tonumber(release_entry[2]) or now
+return { current_count + 1, release_score + window_ms }
 `;
 
 export const SLIDING_WINDOW_DECREMENT_LUA = `
@@ -46,6 +53,7 @@ return 1
 export interface RedisSlidingWindowStoreOptions {
   redis: RedisExecutor;
   prefix?: string;
+  limit?: number;
   now?: () => number;
 }
 
@@ -58,15 +66,20 @@ export class RedisSlidingWindowStore implements Store {
   private readonly redis: RedisExecutor;
   private readonly now: () => number;
   private windowMs = 60_000;
+  private limit: number;
 
   constructor(options: RedisSlidingWindowStoreOptions) {
     this.redis = options.redis;
     this.prefix = options.prefix ?? "prodvet:rl:";
+    this.limit = options.limit ?? Number.MAX_SAFE_INTEGER;
     this.now = options.now ?? (() => Date.now());
   }
 
   init(options: Options): void {
     this.windowMs = options.windowMs;
+    if (typeof options.limit === "number") {
+      this.limit = options.limit;
+    }
   }
 
   private buildKey(key: string): string {
@@ -83,6 +96,7 @@ export class RedisSlidingWindowStore implements Store {
       nowMs,
       this.windowMs,
       member,
+      this.limit,
     )) as [number | string, number | string];
 
     const totalHits = Number(result[0]);
@@ -135,6 +149,7 @@ export function createRateLimiter(
     ? new RedisSlidingWindowStore({
         redis: options.redis,
         prefix: options.prefix,
+        limit: options.limit,
         now: options.now,
       })
     : undefined;
