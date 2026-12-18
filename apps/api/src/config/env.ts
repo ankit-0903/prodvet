@@ -1,5 +1,16 @@
-import "dotenv/config";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import dotenv from "dotenv";
 import { z } from "zod";
+
+const ROOT_ENV_PATH = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "../../../../.env",
+);
+
+// Load root monorepo .env first (documented quickstart), then local fallback without overriding exported env vars.
+dotenv.config({ path: ROOT_ENV_PATH });
+dotenv.config();
 
 const DEV_JWT_FALLBACK = "prodvet-dev-jwt-secret-change-in-production";
 const DEV_ENCRYPTION_FALLBACK = "prodvet-dev-encryption-key-change-in-production";

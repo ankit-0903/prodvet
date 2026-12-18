@@ -1,11 +1,13 @@
 import cookieParser from "cookie-parser";
 import cors from "cors";
-import express from "express";
+import { doubleCsrf } from "csrf-csrf";
+import express, { type NextFunction, type Request, type Response } from "express";
 import helmet from "helmet";
 import { loadEnv, type Env } from "./config/env.js";
 import { checkDatabaseReady, type QueryExecutor } from "./db/pool.js";
 import { createAuthRouter } from "./routes/auth.js";
 import type { GitHubOAuthClient } from "./services/githubOAuth.js";
+import { SESSION_COOKIE_NAME } from "./utils/jwt.js";
 
 export interface AppDeps {
   db?: QueryExecutor;
@@ -18,6 +20,7 @@ export interface AppDeps {
 export function createApp(env: Env = loadEnv(), deps: AppDeps = {}) {
   const app = express();
 
+  app.set("trust proxy", 1);
   app.use(helmet());
   app.use(
     cors({
@@ -25,8 +28,30 @@ export function createApp(env: Env = loadEnv(), deps: AppDeps = {}) {
       credentials: true,
     }),
   );
-  app.use(cookieParser());
+  app.use(cookieParser(env.JWT_SECRET));
   app.use(express.json({ limit: "1mb" }));
+
+  const { invalidCsrfTokenError, generateCsrfToken, doubleCsrfProtection } = doubleCsrf({
+    getSecret: () => env.JWT_SECRET,
+    getSessionIdentifier: (req) => {
+      const cookies = req.cookies as Record<string, unknown> | undefined;
+      const rawSession = cookies?.[SESSION_COOKIE_NAME];
+      return typeof rawSession === "string" && rawSession.length > 0
+        ? rawSession
+        : "anonymous";
+    },
+    cookieName: "prodvet_csrf",
+    cookieOptions: {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: true,
+      path: "/",
+    },
+    size: 64,
+    ignoredMethods: ["GET", "HEAD", "OPTIONS"],
+  });
+
+  app.use(doubleCsrfProtection);
 
   app.get("/health", (_req, res) => {
     res.status(200).json({
@@ -57,10 +82,29 @@ export function createApp(env: Env = loadEnv(), deps: AppDeps = {}) {
     });
   });
 
+  app.get("/api/auth/csrf", (req, res) => {
+    res.status(200).json({ csrfToken: generateCsrfToken(req, res) });
+  });
+
   app.use(
     "/api/auth",
     createAuthRouter(env, { db: deps.db, githubOAuth: deps.githubOAuth }),
   );
+
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (err === invalidCsrfTokenError) {
+      res.status(403).json({
+        error: "invalid_csrf_token",
+        message: "Invalid or missing CSRF token",
+      });
+      return;
+    }
+
+    res.status(500).json({
+      error: "internal_server_error",
+      message: "An unexpected error occurred",
+    });
+  });
 
   return app;
 }

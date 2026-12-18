@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
-import { Router, type CookieOptions } from "express";
+import { Router } from "express";
+import { rateLimit } from "express-rate-limit";
 import { z } from "zod";
 import type { Env } from "../config/env.js";
 import type { QueryExecutor } from "../db/pool.js";
@@ -29,16 +30,6 @@ const callbackQuerySchema = z.object({
   state: z.string().min(1),
 });
 
-function buildCookieOptions(env: Env, maxAgeMs: number): CookieOptions {
-  return {
-    httpOnly: true,
-    sameSite: "lax",
-    secure: env.NODE_ENV === "production",
-    path: "/",
-    maxAge: maxAgeMs,
-  };
-}
-
 export interface AuthRouterDeps {
   db?: QueryExecutor;
   githubOAuth?: GitHubOAuthClient;
@@ -52,6 +43,19 @@ export function createAuthRouter(env: Env, deps: AuthRouterDeps = {}): Router {
   const requireAuth = createRequireAuth(env.JWT_SECRET);
   const githubOAuth = deps.githubOAuth ?? createGitHubOAuthClient(env);
 
+  const authRateLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 60,
+    standardHeaders: "draft-7",
+    legacyHeaders: false,
+    message: {
+      error: "rate_limited",
+      message: "Too many authentication requests, please try again later.",
+    },
+  });
+
+  router.use(authRateLimiter);
+
   router.get("/github", (_req, res) => {
     if (!env.GITHUB_CLIENT_ID || !env.GITHUB_CLIENT_SECRET) {
       res.status(503).json({
@@ -62,11 +66,14 @@ export function createAuthRouter(env: Env, deps: AuthRouterDeps = {}): Router {
     }
 
     const state = crypto.randomBytes(24).toString("hex");
-    res.cookie(
-      OAUTH_STATE_COOKIE_NAME,
-      state,
-      buildCookieOptions(env, OAUTH_STATE_TTL_MS),
-    );
+    res.cookie(OAUTH_STATE_COOKIE_NAME, state, {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: true,
+      signed: true,
+      path: "/",
+      maxAge: OAUTH_STATE_TTL_MS,
+    });
     res.redirect(githubOAuth.buildAuthorizeUrl(state));
   });
 
@@ -79,12 +86,13 @@ export function createAuthRouter(env: Env, deps: AuthRouterDeps = {}): Router {
       return;
     }
 
-    const cookies = req.cookies as Record<string, unknown> | undefined;
-    const expectedState = cookies?.[OAUTH_STATE_COOKIE_NAME];
+    const signedCookies = req.signedCookies as Record<string, unknown> | undefined;
+    const expectedState = signedCookies?.[OAUTH_STATE_COOKIE_NAME];
     res.clearCookie(OAUTH_STATE_COOKIE_NAME, {
       httpOnly: true,
       sameSite: "lax",
-      secure: env.NODE_ENV === "production",
+      secure: true,
+      signed: true,
       path: "/",
     });
 
@@ -138,12 +146,14 @@ export function createAuthRouter(env: Env, deps: AuthRouterDeps = {}): Router {
         env.JWT_SECRET,
       );
 
-      res.cookie(
-        SESSION_COOKIE_NAME,
-        sessionJwt,
-        buildCookieOptions(env, SESSION_COOKIE_TTL_MS),
-      );
-      res.redirect(`${env.APP_WEB_URL.replace(/\/+$/, "")}/dashboard`);
+      res.cookie(SESSION_COOKIE_NAME, sessionJwt, {
+        httpOnly: true,
+        sameSite: "lax",
+        secure: true,
+        path: "/",
+        maxAge: SESSION_COOKIE_TTL_MS,
+      });
+      res.redirect(`${env.APP_WEB_URL.replace(/\/+$/, "")}/`);
     } catch {
       res.status(502).json({
         error: "oauth_exchange_failed",
@@ -152,7 +162,7 @@ export function createAuthRouter(env: Env, deps: AuthRouterDeps = {}): Router {
     }
   });
 
-  router.get("/me", requireAuth, async (req: AuthenticatedRequest, res) => {
+  router.get("/me", requireAuth, async (req: AuthenticatedRequest, res, next) => {
     if (!deps.db) {
       res.status(503).json({
         error: "database_unconfigured",
@@ -161,25 +171,29 @@ export function createAuthRouter(env: Env, deps: AuthRouterDeps = {}): Router {
       return;
     }
 
-    const user = await findUserById(deps.db, req.user!.id);
-    if (!user) {
-      res.status(401).json({
-        error: "unauthorized",
-        message: "Session user no longer exists",
-      });
-      return;
-    }
+    try {
+      const user = await findUserById(deps.db, req.user!.id);
+      if (!user) {
+        res.status(401).json({
+          error: "unauthorized",
+          message: "Session user no longer exists",
+        });
+        return;
+      }
 
-    res.status(200).json({
-      user: {
-        id: user.id,
-        githubId: user.githubId,
-        username: user.username,
-        email: user.email,
-        avatarUrl: user.avatarUrl,
-        createdAt: user.createdAt,
-      },
-    });
+      res.status(200).json({
+        user: {
+          id: user.id,
+          githubId: user.githubId,
+          username: user.username,
+          email: user.email,
+          avatarUrl: user.avatarUrl,
+          createdAt: user.createdAt,
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
   });
 
   router.post("/logout", async (req, res) => {
@@ -188,17 +202,21 @@ export function createAuthRouter(env: Env, deps: AuthRouterDeps = {}): Router {
     res.clearCookie(SESSION_COOKIE_NAME, {
       httpOnly: true,
       sameSite: "lax",
-      secure: env.NODE_ENV === "production",
+      secure: true,
       path: "/",
     });
 
     if (sessionUser && deps.db) {
-      await recordAuditLog(deps.db, {
-        actorUserId: sessionUser.id,
-        action: "auth.logout",
-        resourceType: "user",
-        resourceId: sessionUser.id,
-      });
+      try {
+        await recordAuditLog(deps.db, {
+          actorUserId: sessionUser.id,
+          action: "auth.logout",
+          resourceType: "user",
+          resourceId: sessionUser.id,
+        });
+      } catch {
+        // Logout must still succeed and clear the session cookie if audit logging fails.
+      }
     }
 
     res.status(200).json({ ok: true });
