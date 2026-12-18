@@ -1,4 +1,4 @@
-import request from "supertest";
+import request, { type Response } from "supertest";
 import { describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
 import { loadEnv } from "../src/config/env.js";
@@ -18,7 +18,24 @@ function createTestEnv() {
   });
 }
 
-function createInMemoryAuthDb() {
+function getSetCookies(res: Response): string[] {
+  const header = res.headers["set-cookie"];
+  if (!header) return [];
+  return Array.isArray(header) ? header : [String(header)];
+}
+
+function extractCookiePair(res: Response, name: string): string {
+  const match = getSetCookies(res).find((entry) => entry.startsWith(`${name}=`));
+  if (!match) {
+    throw new Error(`Missing Set-Cookie for ${name}`);
+  }
+  return match.split(";")[0];
+}
+
+function createInMemoryAuthDb(options?: {
+  failFindUser?: boolean;
+  failLogoutAudit?: boolean;
+}) {
   const usersById = new Map<
     string,
     {
@@ -53,22 +70,29 @@ function createInMemoryAuthDb() {
       }
 
       if (text.includes("FROM users WHERE id = $1")) {
+        if (options?.failFindUser) {
+          throw new Error("DB connection lost");
+        }
         const found = usersById.get(String(params[0]));
         return { rows: found ? [found] : [], rowCount: found ? 1 : 0 } as never;
       }
 
       if (text.includes("INSERT INTO audit_logs")) {
+        const action = String(params[1]);
+        if (options?.failLogoutAudit && action === "auth.logout") {
+          throw new Error("Audit insert failed");
+        }
         const now = new Date();
         auditLogs.push({
           actorUserId: (params[0] as string | null) ?? null,
-          action: String(params[1]),
+          action,
         });
         return {
           rows: [
             {
               id: "22222222-2222-4222-8222-222222222222",
               actor_user_id: params[0] ?? null,
-              action: params[1],
+              action,
               resource_type: params[2],
               resource_id: params[3] ?? null,
               metadata: JSON.parse(String(params[4] ?? "{}")),
@@ -125,7 +149,7 @@ describe("GitHub OAuth & session routes", () => {
     expect(res.body.error).toBe("oauth_unconfigured");
   });
 
-  it("rejects callback with 400 when OAuth state is missing or mismatched", async () => {
+  it("rejects callback with 400 for missing or unsigned OAuth state", async () => {
     const { db } = createInMemoryAuthDb();
     const app = createApp(createTestEnv(), {
       db,
@@ -138,38 +162,48 @@ describe("GitHub OAuth & session routes", () => {
     expect(missingStateRes.status).toBe(400);
     expect(missingStateRes.body.error).toBe("invalid_oauth_state");
 
-    const mismatchRes = await request(app)
-      .get("/api/auth/github/callback?code=abc&state=wrong-state")
-      .set("Cookie", "prodvet_oauth_state=expected-state");
-    expect(mismatchRes.status).toBe(400);
-    expect(mismatchRes.body.error).toBe("invalid_oauth_state");
+    const unsignedMatchRes = await request(app)
+      .get("/api/auth/github/callback?code=abc&state=unsigned-state")
+      .set("Cookie", "prodvet_oauth_state=unsigned-state");
+    expect(unsignedMatchRes.status).toBe(400);
+    expect(unsignedMatchRes.body.error).toBe("invalid_oauth_state");
   });
 
-  it("completes OAuth callback, encrypts token, authenticates /me, and logs out", async () => {
+  it("completes signed OAuth flow, enforces CSRF on logout, and clears session", async () => {
     const env = createTestEnv();
     const { db, usersById, auditLogs } = createInMemoryAuthDb();
     const app = createApp(env, {
       db,
       githubOAuth: createStubGitHubOAuth(),
     });
-    const agent = request.agent(app);
 
-    const startRes = await agent.get("/api/auth/github");
+    const startRes = await request(app).get("/api/auth/github");
     expect(startRes.status).toBe(302);
-    const location = startRes.headers.location as string;
-    const state = new URL(location).searchParams.get("state");
+
+    const stateSetCookie = getSetCookies(startRes).find((c) =>
+      c.startsWith("prodvet_oauth_state="),
+    );
+    expect(stateSetCookie).toContain("HttpOnly");
+    expect(stateSetCookie).toContain("Secure");
+    expect(stateSetCookie).toContain("SameSite=Lax");
+
+    const stateCookiePair = extractCookiePair(startRes, "prodvet_oauth_state");
+    const state = new URL(String(startRes.headers.location)).searchParams.get("state");
     expect(state).toBeTruthy();
 
-    const callbackRes = await agent.get(
-      `/api/auth/github/callback?code=valid-code&state=${state}`,
-    );
+    const callbackRes = await request(app)
+      .get(`/api/auth/github/callback?code=valid-code&state=${state}`)
+      .set("Cookie", stateCookiePair);
     expect(callbackRes.status).toBe(302);
-    expect(callbackRes.headers.location).toBe("http://localhost:3000/dashboard");
+    expect(callbackRes.headers.location).toBe("http://localhost:3000/");
 
-    const setCookies = callbackRes.headers["set-cookie"] as unknown as string[];
-    const sessionCookie = setCookies.find((c) => c.startsWith("prodvet_session="));
-    expect(sessionCookie).toContain("HttpOnly");
-    expect(sessionCookie).toContain("SameSite=Lax");
+    const sessionSetCookie = getSetCookies(callbackRes).find((c) =>
+      c.startsWith("prodvet_session="),
+    );
+    expect(sessionSetCookie).toContain("HttpOnly");
+    expect(sessionSetCookie).toContain("Secure");
+    expect(sessionSetCookie).toContain("SameSite=Lax");
+    const sessionCookiePair = extractCookiePair(callbackRes, "prodvet_session");
 
     const storedUser = usersById.get("11111111-1111-4111-8111-111111111111");
     expect(storedUser?.encrypted_github_token).toBeTruthy();
@@ -178,7 +212,7 @@ describe("GitHub OAuth & session routes", () => {
       decryptSecret(storedUser!.encrypted_github_token!, env.TOKEN_ENCRYPTION_KEY),
     ).toBe("gho_live_secret_token_999");
 
-    const meRes = await agent.get("/api/auth/me");
+    const meRes = await request(app).get("/api/auth/me").set("Cookie", sessionCookiePair);
     expect(meRes.status).toBe(200);
     expect(meRes.body.user).toMatchObject({
       id: "11111111-1111-4111-8111-111111111111",
@@ -189,13 +223,66 @@ describe("GitHub OAuth & session routes", () => {
     expect(JSON.stringify(meRes.body)).not.toContain("gho_live_secret_token_999");
     expect(JSON.stringify(meRes.body)).not.toContain("encrypted_github_token");
 
-    const logoutRes = await agent.post("/api/auth/logout");
+    const csrfRejectedLogout = await request(app)
+      .post("/api/auth/logout")
+      .set("Cookie", sessionCookiePair);
+    expect(csrfRejectedLogout.status).toBe(403);
+    expect(csrfRejectedLogout.body.error).toBe("invalid_csrf_token");
+
+    const csrfRes = await request(app)
+      .get("/api/auth/csrf")
+      .set("Cookie", sessionCookiePair);
+    expect(csrfRes.status).toBe(200);
+    const csrfCookiePair = extractCookiePair(csrfRes, "prodvet_csrf");
+    const csrfToken = String(csrfRes.body.csrfToken);
+
+    const logoutRes = await request(app)
+      .post("/api/auth/logout")
+      .set("Cookie", [sessionCookiePair, csrfCookiePair])
+      .set("x-csrf-token", csrfToken);
     expect(logoutRes.status).toBe(200);
     expect(logoutRes.body).toEqual({ ok: true });
-
-    const afterLogoutMe = await agent.get("/api/auth/me");
-    expect(afterLogoutMe.status).toBe(401);
+    expect(extractCookiePair(logoutRes, "prodvet_session")).toBe("prodvet_session=");
 
     expect(auditLogs.map((entry) => entry.action)).toEqual(["auth.login", "auth.logout"]);
+  });
+
+  it("handles DB rejections safely in /me and /logout", async () => {
+    const env = createTestEnv();
+    const { db } = createInMemoryAuthDb({
+      failFindUser: true,
+      failLogoutAudit: true,
+    });
+    const app = createApp(env, {
+      db,
+      githubOAuth: createStubGitHubOAuth(),
+    });
+
+    const startRes = await request(app).get("/api/auth/github");
+    const state = new URL(String(startRes.headers.location)).searchParams.get("state");
+    const callbackRes = await request(app)
+      .get(`/api/auth/github/callback?code=valid&state=${state}`)
+      .set("Cookie", extractCookiePair(startRes, "prodvet_oauth_state"));
+    const sessionCookiePair = extractCookiePair(callbackRes, "prodvet_session");
+
+    const meErrRes = await request(app)
+      .get("/api/auth/me")
+      .set("Cookie", sessionCookiePair);
+    expect(meErrRes.status).toBe(500);
+    expect(meErrRes.body).toEqual({
+      error: "internal_server_error",
+      message: "An unexpected error occurred",
+    });
+
+    const csrfRes = await request(app)
+      .get("/api/auth/csrf")
+      .set("Cookie", sessionCookiePair);
+    const logoutRes = await request(app)
+      .post("/api/auth/logout")
+      .set("Cookie", [sessionCookiePair, extractCookiePair(csrfRes, "prodvet_csrf")])
+      .set("x-csrf-token", String(csrfRes.body.csrfToken));
+    expect(logoutRes.status).toBe(200);
+    expect(logoutRes.body).toEqual({ ok: true });
+    expect(extractCookiePair(logoutRes, "prodvet_session")).toBe("prodvet_session=");
   });
 });
