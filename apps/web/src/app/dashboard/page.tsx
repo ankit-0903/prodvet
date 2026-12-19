@@ -35,6 +35,11 @@ export default function DashboardPage() {
         setRepositories([]);
       }
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setUser(null);
+        setRepositories([]);
+        return;
+      }
       setLoadError(
         err instanceof Error
           ? err.message
@@ -169,19 +174,21 @@ export default function DashboardPage() {
           <input
             type="url"
             required
+            disabled={submitting}
             value={repoUrl}
             onChange={(e) => setRepoUrl(e.target.value)}
             placeholder="https://github.com/owner/repo"
             aria-label="GitHub repository URL"
-            className="rounded-lg border border-slate-700 bg-slate-950 px-3.5 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
+            className="rounded-lg border border-slate-700 bg-slate-950 px-3.5 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none disabled:opacity-60"
           />
           <input
             type="text"
+            disabled={submitting}
             value={defaultBranch}
             onChange={(e) => setDefaultBranch(e.target.value)}
             placeholder="main"
             aria-label="Default branch"
-            className="rounded-lg border border-slate-700 bg-slate-950 px-3.5 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
+            className="rounded-lg border border-slate-700 bg-slate-950 px-3.5 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none disabled:opacity-60"
           />
           <button
             type="submit"
