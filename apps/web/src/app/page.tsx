@@ -1,3 +1,6 @@
+import Link from "next/link";
+import { getGitHubLoginUrl } from "../lib/api";
+
 export default function HomePage() {
   const checks = [
     {
@@ -17,9 +20,9 @@ export default function HomePage() {
 
   return (
     <main className="mx-auto flex max-w-5xl flex-col gap-10 px-6 py-16">
-      <header className="space-y-4">
+      <header className="space-y-5">
         <span className="inline-flex items-center rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-xs font-medium text-emerald-300">
-          Milestone 0 · Foundation Ready
+          Milestone 1 · Auth & Repo Onboarding
         </span>
         <h1 className="text-4xl font-semibold tracking-tight sm:text-5xl">
           Audit AI-built apps before real users find the gaps.
@@ -28,6 +31,20 @@ export default function HomePage() {
           Connect a GitHub repository to run deterministic static security checks and
           LLM-assisted architecture reviews across your frontend, API, and database layer.
         </p>
+        <div className="flex flex-wrap items-center gap-3 pt-1">
+          <Link
+            href="/dashboard"
+            className="rounded-lg bg-emerald-500 px-5 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400"
+          >
+            Open Dashboard
+          </Link>
+          <a
+            href={getGitHubLoginUrl()}
+            className="rounded-lg border border-slate-700 px-5 py-2.5 text-sm font-medium text-slate-200 transition hover:border-slate-500 hover:text-white"
+          >
+            Sign in with GitHub
+          </a>
+        </div>
       </header>
 
       <section className="grid gap-4 sm:grid-cols-3">
