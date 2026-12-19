@@ -154,7 +154,7 @@ export function createAuthRouter(env: Env, deps: AuthRouterDeps = {}): Router {
         path: "/",
         maxAge: SESSION_COOKIE_TTL_MS,
       });
-      res.redirect(`${env.APP_WEB_URL.replace(/\/+$/, "")}/`);
+      res.redirect(`${env.APP_WEB_URL.replace(/\/+$/, "")}/dashboard`);
     } catch {
       res.status(502).json({
         error: "oauth_exchange_failed",

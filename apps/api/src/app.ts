@@ -7,6 +7,7 @@ import { loadEnv, type Env } from "./config/env.js";
 import { checkDatabaseReady, type QueryExecutor } from "./db/pool.js";
 import { checkRedisReady, type RedisExecutor } from "./db/redis.js";
 import { createAuthRouter } from "./routes/auth.js";
+import { createRepositoriesRouter } from "./routes/repositories.js";
 import type { GitHubOAuthClient } from "./services/githubOAuth.js";
 import { SESSION_COOKIE_NAME } from "./utils/jwt.js";
 
@@ -53,8 +54,6 @@ export function createApp(env: Env = loadEnv(), deps: AppDeps = {}) {
     ignoredMethods: ["GET", "HEAD", "OPTIONS"],
   });
 
-  app.use(doubleCsrfProtection);
-
   app.get("/health", (_req, res) => {
     res.status(200).json({
       status: "ok",
@@ -90,10 +89,20 @@ export function createApp(env: Env = loadEnv(), deps: AppDeps = {}) {
 
   app.use(
     "/api/auth",
+    doubleCsrfProtection,
     createAuthRouter(env, {
       db: deps.db,
       redis: deps.redis,
       githubOAuth: deps.githubOAuth,
+    }),
+  );
+
+  app.use(
+    "/api/repositories",
+    createRepositoriesRouter(env, {
+      db: deps.db,
+      redis: deps.redis,
+      csrfProtection: doubleCsrfProtection,
     }),
   );
 

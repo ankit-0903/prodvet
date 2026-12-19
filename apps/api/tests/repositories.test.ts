@@ -101,7 +101,7 @@ describe("repositoriesRepo", () => {
       "https://github.com/ankit-0903/prodvet",
       "ankit-0903",
       "prodvet",
-      "main",
+      null,
     ]);
     expect(created.defaultBranch).toBe("main");
     expect(list).toHaveLength(1);
