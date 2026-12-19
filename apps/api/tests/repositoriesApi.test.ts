@@ -23,7 +23,7 @@ function extractCookiePair(res: Response, name: string): string {
   return match.split(";")[0];
 }
 
-function createInMemoryReposDb() {
+function createInMemoryReposDb(options?: { failAuditLog?: boolean }) {
   const rows: Array<{
     id: string;
     user_id: string;
@@ -42,14 +42,16 @@ function createInMemoryReposDb() {
         const url = String(params[1]);
         const owner = String(params[2]);
         const name = String(params[3]);
-        const defaultBranch = String(params[4]);
+        const explicitBranch = (params[4] as string | null) ?? null;
 
         const existing = rows.find(
           (r) => r.user_id === userId && r.owner === owner && r.name === name,
         );
         if (existing) {
           existing.github_repo_url = url;
-          existing.default_branch = defaultBranch;
+          if (explicitBranch !== null) {
+            existing.default_branch = explicitBranch;
+          }
           return { rows: [existing], rowCount: 1 } as never;
         }
 
@@ -59,7 +61,7 @@ function createInMemoryReposDb() {
           github_repo_url: url,
           owner,
           name,
-          default_branch: defaultBranch,
+          default_branch: explicitBranch ?? "main",
           created_at: new Date(),
         };
         rows.unshift(created);
@@ -75,6 +77,9 @@ function createInMemoryReposDb() {
       }
 
       if (text.includes("INSERT INTO audit_logs")) {
+        if (options?.failAuditLog) {
+          throw new Error("audit log write failed");
+        }
         auditActions.push(String(params[1]));
         return {
           rows: [
@@ -100,7 +105,7 @@ function createInMemoryReposDb() {
 }
 
 describe("GET & POST /api/repositories", () => {
-  it("returns 401 when unauthenticated", async () => {
+  it("returns 401 before CSRF check when unauthenticated, and 403 without CSRF when authenticated", async () => {
     const env = createTestEnv();
     const { db } = createInMemoryReposDb();
     const app = createApp(env, { db });
@@ -108,17 +113,26 @@ describe("GET & POST /api/repositories", () => {
     const getRes = await request(app).get("/api/repositories");
     expect(getRes.status).toBe(401);
 
-    const csrfRes = await request(app).get("/api/auth/csrf");
-    const csrfCookie = extractCookiePair(csrfRes, "prodvet_csrf");
-    const postRes = await request(app)
+    // Unauthenticated POST without CSRF must still return 401 (not 403)
+    const unauthPostRes = await request(app)
       .post("/api/repositories")
-      .set("Cookie", csrfCookie)
-      .set("x-csrf-token", String(csrfRes.body.csrfToken))
       .send({ githubRepoUrl: "https://github.com/ankit-0903/prodvet" });
-    expect(postRes.status).toBe(401);
+    expect(unauthPostRes.status).toBe(401);
+
+    // Authenticated POST without CSRF must return 403
+    const token = signSessionToken(
+      { id: "user-a", githubId: 101, username: "alice" },
+      env.JWT_SECRET,
+    );
+    const noCsrfPostRes = await request(app)
+      .post("/api/repositories")
+      .set("Cookie", `${SESSION_COOKIE_NAME}=${token}`)
+      .send({ githubRepoUrl: "https://github.com/ankit-0903/prodvet" });
+    expect(noCsrfPostRes.status).toBe(403);
+    expect(noCsrfPostRes.body.error).toBe("invalid_csrf_token");
   });
 
-  it("registers valid repos, rejects malformed URLs, and isolates tenants", async () => {
+  it("normalizes case, preserves branch on re-registration, isolates tenants, and tolerates audit errors", async () => {
     const env = createTestEnv();
     const { db, auditActions } = createInMemoryReposDb();
     const app = createApp(env, { db });
@@ -141,7 +155,7 @@ describe("GET & POST /api/repositories", () => {
       .post("/api/repositories")
       .set("Cookie", [cookieA, csrfCookieA])
       .set("x-csrf-token", csrfTokenA)
-      .send({ githubRepoUrl: "https://gitlab.com/not/github" });
+      .send({ githubRepoUrl: "https://github.com/ankit-0903/prodvet/../other" });
     expect(badUrlRes.status).toBe(400);
     expect(badUrlRes.body.error).toBe("invalid_github_url");
 
@@ -149,15 +163,27 @@ describe("GET & POST /api/repositories", () => {
       .post("/api/repositories")
       .set("Cookie", [cookieA, csrfCookieA])
       .set("x-csrf-token", csrfTokenA)
-      .send({ githubRepoUrl: "https://github.com/ankit-0903/prodvet.git/" });
+      .send({
+        githubRepoUrl: "https://github.com/Ankit-0903/ProdVet.git/",
+        defaultBranch: "develop",
+      });
     expect(createRes.status).toBe(201);
     expect(createRes.body.repository).toMatchObject({
       owner: "ankit-0903",
       name: "prodvet",
       githubRepoUrl: "https://github.com/ankit-0903/prodvet",
-      defaultBranch: "main",
+      defaultBranch: "develop",
       userId: "user-a",
     });
+
+    // Re-registering same repo with different casing & omitted defaultBranch keeps "develop"
+    const reRegisterRes = await request(app)
+      .post("/api/repositories")
+      .set("Cookie", [cookieA, csrfCookieA])
+      .set("x-csrf-token", csrfTokenA)
+      .send({ githubRepoUrl: "https://github.com/ankit-0903/prodvet" });
+    expect(reRegisterRes.status).toBe(201);
+    expect(reRegisterRes.body.repository.defaultBranch).toBe("develop");
 
     const listA = await request(app).get("/api/repositories").set("Cookie", cookieA);
     expect(listA.status).toBe(200);
@@ -168,7 +194,17 @@ describe("GET & POST /api/repositories", () => {
       .set("Cookie", `${SESSION_COOKIE_NAME}=${tokenB}`);
     expect(listB.status).toBe(200);
     expect(listB.body.repositories).toHaveLength(0);
+    expect(auditActions).toEqual(["repository.registered", "repository.registered"]);
 
-    expect(auditActions).toEqual(["repository.registered"]);
+    // Tolerate audit log failures after DB upsert succeeds
+    const { db: auditFailDb } = createInMemoryReposDb({ failAuditLog: true });
+    const resilientApp = createApp(env, { db: auditFailDb });
+    const resilientRes = await request(resilientApp)
+      .post("/api/repositories")
+      .set("Cookie", [cookieA, csrfCookieA])
+      .set("x-csrf-token", csrfTokenA)
+      .send({ githubRepoUrl: "https://github.com/ankit-0903/prodvet" });
+    expect(resilientRes.status).toBe(201);
+    expect(resilientRes.body.repository.name).toBe("prodvet");
   });
 });
