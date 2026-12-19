@@ -195,7 +195,7 @@ describe("GitHub OAuth & session routes", () => {
       .get(`/api/auth/github/callback?code=valid-code&state=${state}`)
       .set("Cookie", stateCookiePair);
     expect(callbackRes.status).toBe(302);
-    expect(callbackRes.headers.location).toBe("http://localhost:3000/");
+    expect(callbackRes.headers.location).toBe("http://localhost:3000/dashboard");
 
     const sessionSetCookie = getSetCookies(callbackRes).find((c) =>
       c.startsWith("prodvet_session="),
