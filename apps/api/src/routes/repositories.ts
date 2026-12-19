@@ -1,4 +1,4 @@
-import { Router } from "express";
+import { Router, type RequestHandler } from "express";
 import type { Env } from "../config/env.js";
 import type { QueryExecutor } from "../db/pool.js";
 import type { RedisExecutor } from "../db/redis.js";
@@ -17,6 +17,7 @@ import { parseGitHubRepoUrl, registerRepositoryBodySchema } from "../utils/githu
 export interface RepositoriesRouterDeps {
   db?: QueryExecutor;
   redis?: RedisExecutor;
+  csrfProtection?: RequestHandler;
 }
 
 /**
@@ -36,8 +37,11 @@ export function createRepositoriesRouter(
     message: "Too many repository requests, please try again later.",
   });
 
-  // Authenticate first so rate limiting keys per verified user ID.
+  // Authenticate before CSRF and rate limiting so unauthenticated calls always return 401.
   router.use(requireAuth);
+  if (deps.csrfProtection) {
+    router.use(deps.csrfProtection);
+  }
   router.use(repoRateLimiter);
 
   router.get("/", async (req: AuthenticatedRequest, res, next) => {
@@ -93,17 +97,21 @@ export function createRepositoriesRouter(
         defaultBranch: parsedBody.data.defaultBranch,
       });
 
-      await recordAuditLog(deps.db, {
-        actorUserId: req.user!.id,
-        action: "repository.registered",
-        resourceType: "repository",
-        resourceId: repository.id,
-        metadata: {
-          owner: repository.owner,
-          name: repository.name,
-          defaultBranch: repository.defaultBranch,
-        },
-      });
+      try {
+        await recordAuditLog(deps.db, {
+          actorUserId: req.user!.id,
+          action: "repository.registered",
+          resourceType: "repository",
+          resourceId: repository.id,
+          metadata: {
+            owner: repository.owner,
+            name: repository.name,
+            defaultBranch: repository.defaultBranch,
+          },
+        });
+      } catch {
+        // Keep committed repository registration intact if audit log insertion fails.
+      }
 
       res.status(201).json({ repository });
     } catch (err) {

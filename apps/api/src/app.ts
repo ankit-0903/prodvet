@@ -54,8 +54,6 @@ export function createApp(env: Env = loadEnv(), deps: AppDeps = {}) {
     ignoredMethods: ["GET", "HEAD", "OPTIONS"],
   });
 
-  app.use(doubleCsrfProtection);
-
   app.get("/health", (_req, res) => {
     res.status(200).json({
       status: "ok",
@@ -91,6 +89,7 @@ export function createApp(env: Env = loadEnv(), deps: AppDeps = {}) {
 
   app.use(
     "/api/auth",
+    doubleCsrfProtection,
     createAuthRouter(env, {
       db: deps.db,
       redis: deps.redis,
@@ -103,6 +102,7 @@ export function createApp(env: Env = loadEnv(), deps: AppDeps = {}) {
     createRepositoriesRouter(env, {
       db: deps.db,
       redis: deps.redis,
+      csrfProtection: doubleCsrfProtection,
     }),
   );
 

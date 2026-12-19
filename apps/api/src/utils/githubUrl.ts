@@ -1,8 +1,8 @@
 import { z } from "zod";
 
-const GITHUB_OWNER_REGEX = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$/;
-const GITHUB_REPO_REGEX = /^[a-zA-Z0-9._-]+$/;
-const BRANCH_NAME_REGEX = /^[a-zA-Z0-9._/-]{1,100}$/;
+const GITHUB_OWNER_REGEX = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/;
+const GITHUB_REPO_REGEX = /^[a-z0-9._-]+$/;
+const BRANCH_CHAR_REGEX = /^[a-zA-Z0-9._/-]{1,100}$/;
 
 export interface ParsedGitHubRepo {
   owner: string;
@@ -11,11 +11,67 @@ export interface ParsedGitHubRepo {
 }
 
 /**
- * Parse and validate an HTTPS GitHub repository URL (`https://github.com/owner/repo`),
- * rejecting non-GitHub hosts, credentials in URLs, traversal segments, and extra subpaths.
+ * Validate Git branch refname rules (rejects `..`, `//`, leading `-`, `.lock`, etc.).
+ */
+export function isValidGitBranchName(branch: string): boolean {
+  if (!BRANCH_CHAR_REGEX.test(branch)) {
+    return false;
+  }
+  if (
+    branch.startsWith("/") ||
+    branch.endsWith("/") ||
+    branch.startsWith("-") ||
+    branch.endsWith(".") ||
+    branch.includes("//") ||
+    branch.includes("..")
+  ) {
+    return false;
+  }
+
+  const segments = branch.split("/");
+  return segments.every(
+    (segment) =>
+      segment.length > 0 &&
+      segment !== "." &&
+      !segment.startsWith(".") &&
+      !segment.endsWith(".lock"),
+  );
+}
+
+/**
+ * Parse, normalize (lowercase owner/name), and validate an HTTPS GitHub repo URL,
+ * checking raw path segments before URL normalization to reject traversal segments.
  */
 export function parseGitHubRepoUrl(rawUrl: string): ParsedGitHubRepo | null {
   const trimmed = rawUrl.trim();
+  const schemeMatch = /^https:\/\/([^/?#]+)(\/[^?#]*)?([?#].*)?$/i.exec(trimmed);
+  if (!schemeMatch) {
+    return null;
+  }
+
+  const rawPath = schemeMatch[2] ?? "";
+  const rawSegments = rawPath.split("/").filter(Boolean);
+  if (rawSegments.length !== 2) {
+    return null;
+  }
+
+  for (const seg of rawSegments) {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(seg);
+    } catch {
+      return null;
+    }
+    if (
+      decoded === "." ||
+      decoded === ".." ||
+      decoded.includes("/") ||
+      decoded.includes("\\")
+    ) {
+      return null;
+    }
+  }
+
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
@@ -36,25 +92,20 @@ export function parseGitHubRepoUrl(rawUrl: string): ParsedGitHubRepo | null {
     return null;
   }
 
-  const segments = parsed.pathname.split("/").filter(Boolean);
-  if (segments.length !== 2) {
-    return null;
-  }
-
-  const owner = segments[0];
-  const rawName = segments[1].replace(/\.git$/i, "");
+  const owner = rawSegments[0].toLowerCase();
+  const name = rawSegments[1].replace(/\.git$/i, "").toLowerCase();
 
   if (!GITHUB_OWNER_REGEX.test(owner)) {
     return null;
   }
-  if (!GITHUB_REPO_REGEX.test(rawName) || rawName === "." || rawName === "..") {
+  if (!GITHUB_REPO_REGEX.test(name) || name === "." || name === "..") {
     return null;
   }
 
   return {
     owner,
-    name: rawName,
-    canonicalUrl: `https://github.com/${owner}/${rawName}`,
+    name,
+    canonicalUrl: `https://github.com/${owner}/${name}`,
   };
 }
 
@@ -67,8 +118,7 @@ export const registerRepositoryBodySchema = z.object({
   defaultBranch: z
     .string()
     .trim()
-    .regex(BRANCH_NAME_REGEX, "Invalid branch name")
-    .refine((val) => !val.includes("..") && !val.startsWith("/") && !val.endsWith("/"), {
+    .refine(isValidGitBranchName, {
       message: "Invalid branch name",
     })
     .optional(),

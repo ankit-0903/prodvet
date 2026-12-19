@@ -50,15 +50,15 @@ export async function upsertRepository(
   db: QueryExecutor,
   input: UpsertRepositoryInput,
 ): Promise<RepositoryRecord> {
-  const defaultBranch = input.defaultBranch ?? "main";
+  const explicitBranch = input.defaultBranch ?? null;
   const result = await db.query<RepositoryRow>(
     `INSERT INTO repositories (user_id, github_repo_url, owner, name, default_branch)
-     VALUES ($1, $2, $3, $4, $5)
+     VALUES ($1, $2, $3, $4, COALESCE($5, 'main'))
      ON CONFLICT (user_id, owner, name) DO UPDATE SET
        github_repo_url = EXCLUDED.github_repo_url,
-       default_branch = EXCLUDED.default_branch
+       default_branch = COALESCE($5, repositories.default_branch)
      RETURNING ${REPO_COLUMNS}`,
-    [input.userId, input.githubRepoUrl, input.owner, input.name, defaultBranch],
+    [input.userId, input.githubRepoUrl, input.owner, input.name, explicitBranch],
   );
   return toRepositoryRecord(result.rows[0]);
 }
