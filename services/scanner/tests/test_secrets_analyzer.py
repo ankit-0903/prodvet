@@ -1,8 +1,9 @@
+import time
 from pathlib import Path
 
 from app.analyzers.secrets import scan_secrets
 from app.redaction import is_placeholder_value, redact_line_snippet, redact_secret, shannon_entropy
-from app.walker import walk_source_files
+from app.walker import ScannedFile, walk_source_files
 
 
 def test_redaction_and_entropy_helpers() -> None:
@@ -174,3 +175,117 @@ def test_scan_secrets_detects_high_entropy_assignment_without_false_positives(
     assert findings[0].rule_id == "SEC_HIGH_ENTROPY_SECRET"
     assert findings[0].line_number == 1
     assert "x9K2mP7qR4tV8wZ3yB6nC5vF1gH0jL" not in (findings[0].evidence_redacted or "")
+
+
+def test_scan_secrets_regression_edge_cases(tmp_path: Path) -> None:
+    # 1. .env.defaults and .env.schema are treated as committed dotenv files, not templates
+    (tmp_path / ".env.defaults").write_text(
+        'API_SECRET="defaults_real_secret_value_123"\n', encoding="utf-8"
+    )
+    (tmp_path / ".env.schema").write_text(
+        'SERVICE_TOKEN="schema_real_secret_value_456"\n', encoding="utf-8"
+    )
+
+    # 2. Placeholder/empty NEXT_PUBLIC values suppressed; safe-then-secret caught
+    (tmp_path / ".env.example").write_text(
+        'NEXT_PUBLIC_API_KEY=your_api_key_here\nNEXT_PUBLIC_ADMIN_SECRET=""\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "web.ts").write_text(
+        "\n".join(
+            [
+                "const keys = [process.env.NEXT_PUBLIC_PUBLISHABLE_API_KEY, "
+                "process.env.NEXT_PUBLIC_ADMIN_SECRET];",
+                'const cfg = { NEXT_PUBLIC_API_KEY: "" };',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 3. Escaped quotes in dotenv do not leak secret suffix
+    (tmp_path / ".env").write_text(
+        'PASSWORD="ab\\"escaped_secret_suffix_987654"\n',
+        encoding="utf-8",
+    )
+
+    # 4. Quoted JSON key + punctuation in secret + long identifier + >100k nonmatching identifier
+    long_key = ("A" * 170) + "_SECRET"
+    (tmp_path / "settings.json").write_text(
+        '{\n  "APP_WEBHOOK_SECRET": "x9K2mP7qR4tV8wZ3yB6nC5vF1gH0jL!@"\n}\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "long_id.py").write_text(
+        "\n".join(
+            [
+                f'{long_key} = "pQ9!mX4@zK7#rL2$vN8%bT5^wY1&cJ"',
+                ("secret" * 4000) + ";",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 5. Multiple secrets on a single line are all redacted in every finding on that line
+    key1 = "sk-proj-" + "FirstKey11112222333344445555"
+    key2 = "sk-proj-" + "SecondKey6666777788889999000"
+    aws_k = "AKIA" + "1234567890FEDCBA"
+    (tmp_path / "multi.ts").write_text(
+        f'export const MULTI = ["{key1}", "{key2}", "{aws_k}"];\n',
+        encoding="utf-8",
+    )
+
+    start = time.monotonic()
+    files = walk_source_files(tmp_path)
+
+    # 6. Path > 500 chars does not raise ValidationError or abort the scan
+    deep_file = tmp_path / "deep_holder" / ".env"
+    deep_file.parent.mkdir()
+    deep_file.write_text('DEEP_TOKEN="deep_secret_token_999888777"\n', encoding="utf-8")
+    deep_rel_path = ("nested/" * 80) + ".env"  # > 500 chars
+    assert len(deep_rel_path) > 500
+    files.append(
+        ScannedFile(
+            rel_path=deep_rel_path,
+            abs_path=deep_file,
+            size_bytes=deep_file.stat().st_size,
+        )
+    )
+
+    findings = scan_secrets(files)
+    elapsed = time.monotonic() - start
+    assert elapsed < 2.0
+
+    by_file: dict[str, list] = {}
+    for item in findings:
+        by_file.setdefault(item.file_path, []).append(item)
+
+    assert ".env.defaults" in by_file
+    assert ".env.schema" in by_file
+    assert ".env.example" not in by_file
+    assert deep_rel_path in by_file
+
+    env_evidence = by_file[".env"][0].evidence_redacted or ""
+    assert "escaped_secret_suffix_987654" not in env_evidence
+
+    web_findings = by_file["web.ts"]
+    assert len(web_findings) == 1
+    assert "NEXT_PUBLIC_ADMIN_SECRET" in web_findings[0].title
+
+    assert len(by_file["settings.json"]) == 1
+    assert by_file["settings.json"][0].rule_id == "SEC_HIGH_ENTROPY_SECRET"
+    assert "x9K2mP7qR4tV8wZ3yB6nC5vF1gH0jL!@" not in (
+        by_file["settings.json"][0].evidence_redacted or ""
+    )
+
+    assert len(by_file["long_id.py"]) == 1
+    assert len(by_file["long_id.py"][0].title) <= 200
+    assert long_key in by_file["long_id.py"][0].description
+
+    multi_findings = by_file["multi.ts"]
+    assert len(multi_findings) == 2  # SEC_OPENAI_KEY and SEC_AWS_ACCESS_KEY
+    for item in multi_findings:
+        evidence = item.evidence_redacted or ""
+        assert key1 not in evidence
+        assert key2 not in evidence
+        assert aws_k not in evidence
