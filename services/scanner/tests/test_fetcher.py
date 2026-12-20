@@ -60,6 +60,7 @@ def test_extract_tarball_safely_strips_github_prefix(tmp_path: Path) -> None:
     [
         ("ankit-prodvet-sha/../../evil.txt", b"pwn", None),
         ("../outside.txt", b"pwn", None),
+        (r"ankit-prodvet-sha/src\app.py", b"pwn", None),
         ("ankit-prodvet-sha/link", b"", tarfile.SYMTYPE),
         ("ankit-prodvet-sha/hardlink", b"", tarfile.LNKTYPE),
     ],
@@ -86,6 +87,85 @@ def test_extract_tarball_enforces_file_count_and_member_size(tmp_path: Path) -> 
     archive_big.write_bytes(large_member)
     with pytest.raises(ArchiveTooLargeError):
         extract_tarball_safely(archive_big, tmp_path / "out2", max_member_bytes=512)
+
+
+def test_extract_tarball_skips_oversized_excluded_assets_and_wraps_truncated_gzip(
+    tmp_path: Path,
+) -> None:
+    mixed = _build_tar_bytes(
+        [
+            ("root/dist/app.min.js", b"a" * 2048, None),
+            ("root/assets/logo.png", b"b" * 2048, None),
+            ("root/src/app.py", b"print('ok')\n", None),
+        ]
+    )
+    archive_mixed = tmp_path / "mixed.tar.gz"
+    archive_mixed.write_bytes(mixed)
+    out_mixed = tmp_path / "out_mixed"
+
+    count = extract_tarball_safely(archive_mixed, out_mixed, max_member_bytes=512)
+
+    assert count == 1
+    assert (out_mixed / "src" / "app.py").read_text(encoding="utf-8") == "print('ok')\n"
+    assert not (out_mixed / "dist" / "app.min.js").exists()
+
+    # Truncate compressed archive mid-stream so gzip/tar raises EOFError or zlib.error
+    valid = _build_tar_bytes(
+        [
+            ("root/src/a.py", bytes(range(256)) * 8, None),
+            ("root/src/b.py", bytes(range(256)) * 8, None),
+        ]
+    )
+    truncated = tmp_path / "truncated.tar.gz"
+    truncated.write_bytes(valid[: len(valid) // 2])
+
+    with pytest.raises(ArchiveFetchError):
+        extract_tarball_safely(truncated, tmp_path / "out_trunc")
+
+
+def test_fetch_github_tarball_handles_redirect_on_default_client_and_enforces_timeout(
+    tmp_path: Path,
+) -> None:
+    archive_bytes = _build_tar_bytes([("ankit-prodvet-sha/src/main.py", b"x = 1\n", None)])
+    observed_hosts: list[str] = []
+
+    def codeload_handler(request: httpx.Request) -> httpx.Response:
+        observed_hosts.append(request.url.host)
+        timeout_ext = request.extensions.get("timeout", {})
+        assert timeout_ext.get("read") == 5.0
+
+        if request.url.host == "api.github.com":
+            assert request.headers.get("Authorization") == "Bearer ghp_secret"
+            # Even with an oversized redirect body, manual redirect must not buffer/count it
+            return httpx.Response(
+                302,
+                headers={"Location": "https://codeload.github.com/ankit-0903/prodvet/tar.gz/main"},
+                content=b"R" * 4096,
+            )
+
+        assert request.url.host == "codeload.github.com"
+        assert "authorization" not in {k.lower() for k in request.headers}
+        return httpx.Response(200, content=archive_bytes)
+
+    # Injected client has follow_redirects=False (default) and timeout=None
+    borrowed_client = httpx.Client(
+        transport=httpx.MockTransport(codeload_handler),
+        timeout=None,
+    )
+    count = fetch_github_tarball(
+        "ankit-0903",
+        "prodvet",
+        "main",
+        tmp_path,
+        github_token="ghp_secret",
+        max_archive_bytes=1024,
+        timeout_seconds=5.0,
+        client=borrowed_client,
+    )
+
+    assert count == 1
+    assert observed_hosts == ["api.github.com", "codeload.github.com"]
+    assert (tmp_path / "src" / "main.py").read_text(encoding="utf-8") == "x = 1\n"
 
 
 def test_fetch_github_tarball_streams_and_cleans_up(tmp_path: Path) -> None:
