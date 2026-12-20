@@ -1,4 +1,5 @@
 import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -75,13 +76,50 @@ class ScannedFile:
     size_bytes: int
 
 
+def is_dotenv_filename(filename: str) -> bool:
+    """Return True if filename is a dotenv file that should still be inspected as text."""
+    return filename.lower().startswith(".env")
+
+
+def is_excluded_asset(rel_parts: tuple[str, ...] | list[str]) -> bool:
+    """Return True if rel_parts belongs to an ignored directory or non-scannable asset type."""
+    if not rel_parts:
+        return False
+    if any(part in IGNORED_DIRS for part in rel_parts[:-1]):
+        return True
+
+    name_lower = rel_parts[-1].lower()
+    if is_dotenv_filename(name_lower):
+        return False
+
+    if any(name_lower.endswith(suffix) for suffix in MINIFIED_SUFFIXES):
+        return True
+
+    return Path(name_lower).suffix.lower() in BINARY_EXTENSIONS
+
+
 def _is_binary_content(path: Path) -> bool:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
-        with path.open("rb") as handle:
-            sample = handle.read(1024)
+        fd = os.open(path, flags)
+    except OSError:
+        return True
+
+    try:
+        file_stat = os.fstat(fd)
+        if not stat.S_ISREG(file_stat.st_mode):
+            return True
+        sample = os.read(fd, 1024)
         return b"\x00" in sample
     except OSError:
         return True
+    finally:
+        os.close(fd)
 
 
 def _should_skip_file(path: Path, size_bytes: int, max_file_bytes: int) -> bool:
@@ -91,11 +129,12 @@ def _should_skip_file(path: Path, size_bytes: int, max_file_bytes: int) -> bool:
         return True
 
     name_lower = path.name.lower()
-    if any(name_lower.endswith(suffix) for suffix in MINIFIED_SUFFIXES):
-        return True
+    if not is_dotenv_filename(name_lower):
+        if any(name_lower.endswith(suffix) for suffix in MINIFIED_SUFFIXES):
+            return True
 
-    if path.suffix.lower() in BINARY_EXTENSIONS:
-        return True
+        if path.suffix.lower() in BINARY_EXTENSIONS:
+            return True
 
     return _is_binary_content(path)
 
@@ -118,10 +157,14 @@ def walk_source_files(
         for filename in sorted(filenames):
             candidate = current_dir / filename
             try:
-                size_bytes = candidate.stat().st_size
+                file_stat = candidate.lstat()
             except OSError:
                 continue
 
+            if not stat.S_ISREG(file_stat.st_mode):
+                continue
+
+            size_bytes = file_stat.st_size
             if _should_skip_file(candidate, size_bytes, max_file_bytes):
                 continue
 

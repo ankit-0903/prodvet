@@ -1,6 +1,8 @@
+import gzip
 import shutil
 import tarfile
 import tempfile
+import zlib
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
@@ -9,13 +11,16 @@ from urllib.parse import urlparse
 import httpx
 
 from app.schemas import validate_git_ref, validate_github_owner, validate_github_repo
+from app.walker import is_excluded_asset
 
 DEFAULT_MAX_ARCHIVE_BYTES = 50 * 1024 * 1024  # 50 MB
 DEFAULT_MAX_FILES = 5000
 DEFAULT_MAX_MEMBER_BYTES = 2 * 1024 * 1024  # 2 MB per extracted file
 DEFAULT_TIMEOUT_SECONDS = 30.0
+DEFAULT_MAX_REDIRECTS = 5
 
 _ALLOWED_HOSTS = {"github.com", "api.github.com", "codeload.github.com"}
+_REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
 
 
 class ArchiveFetchError(Exception):
@@ -43,11 +48,12 @@ def _is_allowed_github_host(url: str) -> bool:
 
 
 def _strip_github_prefix(member_name: str, strip_top_dir: bool) -> PurePosixPath | None:
-    normalized = member_name.replace("\\", "/").lstrip("/")
+    if "\x00" in member_name or ":" in member_name or "\\" in member_name:
+        raise UnsafeArchiveError(f"Unsafe archive entry path: {member_name!r}")
+
+    normalized = member_name.lstrip("/")
     if not normalized or normalized == ".":
         return None
-    if "\x00" in normalized or ":" in normalized:
-        raise UnsafeArchiveError(f"Unsafe archive entry path: {member_name!r}")
 
     parts = [p for p in normalized.split("/") if p]
     if not parts:
@@ -74,6 +80,7 @@ def extract_tarball_safely(
     """Safely extract regular files from a gzipped tar archive into dest_dir."""
     dest_root = dest_dir.resolve()
     dest_root.mkdir(parents=True, exist_ok=True)
+    seen_files = 0
     extracted_files = 0
 
     try:
@@ -105,11 +112,14 @@ def extract_tarball_safely(
                     target_path.mkdir(parents=True, exist_ok=True)
                     continue
 
-                extracted_files += 1
-                if extracted_files > max_files:
+                seen_files += 1
+                if seen_files > max_files:
                     raise ArchiveTooLargeError(f"Archive exceeds maximum file limit ({max_files})")
 
+                excluded_asset = is_excluded_asset(rel_posix.parts)
                 if member.size > max_member_bytes:
+                    if excluded_asset:
+                        continue
                     raise ArchiveTooLargeError(
                         f"Archive member {member.name!r} exceeds {max_member_bytes} bytes"
                     )
@@ -135,8 +145,12 @@ def extract_tarball_safely(
                             out_file.write(chunk)
                 except ArchiveTooLargeError:
                     target_path.unlink(missing_ok=True)
+                    if excluded_asset:
+                        continue
                     raise
-    except tarfile.TarError as exc:
+
+                extracted_files += 1
+    except (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile) as exc:
         raise ArchiveFetchError(f"Invalid tar.gz archive: {exc}") from exc
 
     return extracted_files
@@ -171,37 +185,63 @@ def fetch_github_tarball(
     with tempfile.TemporaryDirectory(prefix="prodvet-dl-") as dl_dir:
         temp_archive = Path(dl_dir) / "archive.tar.gz"
         owns_client = client is None
-        http_client = client or httpx.Client(
-            timeout=httpx.Timeout(timeout_seconds),
-            follow_redirects=True,
-        )
+        request_timeout = httpx.Timeout(timeout_seconds)
+        http_client = client or httpx.Client(timeout=request_timeout)
+        initial_host = urlparse(tarball_url).hostname
+        current_url = tarball_url
         try:
-            with http_client.stream("GET", tarball_url, headers=headers) as response:
-                for hop in [*response.history, response]:
-                    if not _is_allowed_github_host(str(hop.url)):
-                        raise UnsafeArchiveError(f"Redirected to untrusted host: {hop.url.host!r}")
+            for _ in range(DEFAULT_MAX_REDIRECTS + 1):
+                if not _is_allowed_github_host(current_url):
+                    host = urlparse(current_url).hostname
+                    raise UnsafeArchiveError(f"Redirected to untrusted host: {host!r}")
 
-                if response.status_code >= 400:
-                    raise ArchiveFetchError(
-                        f"GitHub archive download failed with status {response.status_code}"
-                    )
+                current_host = urlparse(current_url).hostname
+                req_headers = (
+                    headers
+                    if current_host == initial_host
+                    else {k: v for k, v in headers.items() if k.lower() != "authorization"}
+                )
 
-                content_length = response.headers.get("content-length")
-                if content_length and content_length.isdigit():
-                    if int(content_length) > max_archive_bytes:
-                        raise ArchiveTooLargeError(
-                            f"Archive Content-Length exceeds {max_archive_bytes} bytes"
+                with http_client.stream(
+                    "GET",
+                    current_url,
+                    headers=req_headers,
+                    follow_redirects=False,
+                    timeout=request_timeout,
+                ) as response:
+                    if response.status_code in _REDIRECT_STATUS_CODES:
+                        location = response.headers.get("location")
+                        if not location:
+                            raise ArchiveFetchError(
+                                f"GitHub redirect {response.status_code} missing Location header"
+                            )
+                        current_url = str(response.url.join(location))
+                        continue
+
+                    if response.status_code >= 400:
+                        raise ArchiveFetchError(
+                            f"GitHub archive download failed with status {response.status_code}"
                         )
 
-                downloaded = 0
-                with temp_archive.open("wb") as archive_file:
-                    for chunk in response.iter_bytes(chunk_size=64 * 1024):
-                        downloaded += len(chunk)
-                        if downloaded > max_archive_bytes:
+                    content_length = response.headers.get("content-length")
+                    if content_length and content_length.isdigit():
+                        if int(content_length) > max_archive_bytes:
                             raise ArchiveTooLargeError(
-                                f"Archive download exceeded {max_archive_bytes} bytes"
+                                f"Archive Content-Length exceeds {max_archive_bytes} bytes"
                             )
-                        archive_file.write(chunk)
+
+                    downloaded = 0
+                    with temp_archive.open("wb") as archive_file:
+                        for chunk in response.iter_bytes(chunk_size=64 * 1024):
+                            downloaded += len(chunk)
+                            if downloaded > max_archive_bytes:
+                                raise ArchiveTooLargeError(
+                                    f"Archive download exceeded {max_archive_bytes} bytes"
+                                )
+                            archive_file.write(chunk)
+                    break
+            else:
+                raise ArchiveFetchError("Too many redirects while downloading repository archive")
         except httpx.TimeoutException as exc:
             raise ArchiveTimeoutError("Timed out downloading repository archive") from exc
         except httpx.HTTPError as exc:
