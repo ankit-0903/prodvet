@@ -125,3 +125,36 @@ def redact_line_snippet(
     if len(masked) > max_length:
         masked = f"{masked[: max_length - 3]}..."
     return masked
+
+
+_EMBEDDED_URI_PASS_RE = re.compile(
+    r"\b(?:https?|git\+https?|ssh|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp)://"
+    r"[^/\s:@\"'<>]+:([^/\s@\"'<>]+)@[^/\s\"'<>]+"
+)
+_INLINE_AUTH_RE = re.compile(r"\b(?:Bearer|Basic|Token)\s+([A-Za-z0-9._~+/=-]{12,})", re.IGNORECASE)
+_COMMON_SECRET_TOKEN_RE = re.compile(
+    r"\b("
+    r"sk-(?!ant-)(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}"
+    r"|sk-ant-(?:api03-)?[A-Za-z0-9_-]{20,}"
+    r"|(?:AKIA|ASIA)[0-9A-Z]{16}"
+    r"|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{22,}"
+    r"|(?:sk|rk)_live_[A-Za-z0-9]{16,}"
+    r"|xox(?:b|p|a|r|s)-[A-Za-z0-9-]{16,}"
+    r"|AIza[0-9A-Za-z_-]{35}"
+    r")\b"
+)
+
+
+def sanitize_evidence_line(
+    line: str,
+    extra_secrets: Iterable[str] = (),
+    *,
+    max_length: int = 240,
+) -> str:
+    """Detect common credentials/URI passwords in an evidence line and redact before truncating."""
+    discovered: list[str] = list(extra_secrets)
+    for pattern in (_EMBEDDED_URI_PASS_RE, _INLINE_AUTH_RE, _COMMON_SECRET_TOKEN_RE):
+        for match in pattern.finditer(line):
+            discovered.append(match.group(1))
+    return redact_line_snippet(line, discovered, max_length=max_length)
