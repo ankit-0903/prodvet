@@ -30,24 +30,49 @@ _SENSITIVE_KEY_NAME_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Matches client-bundled env prefixes exposing sensitive server credentials in Next.js / Vite / CRA.
-_CLIENT_ENV_EXPOSURE_RE = re.compile(
-    r"\b((?:NEXT_PUBLIC|VITE|REACT_APP)_[A-Z0-9_]*?(?:"
-    r"SECRET|PRIVATE_KEY|SERVICE_ROLE|DATABASE_URL|DB_URL|JWT_SECRET|"
-    r"SIGNING_KEY|ACCESS_KEY|CLIENT_SECRET|WEBHOOK_SECRET|ADMIN_KEY|ADMIN_TOKEN|"
-    r"OPENAI_API_KEY|ANTHROPIC_API_KEY|STRIPE_SECRET|API_KEY|API_TOKEN|AUTH_TOKEN"
-    r")[A-Z0-9_]*)\b"
+# Matches any client-bundled env identifier; _is_sensitive_client_env_name filters safe/URL names.
+_CLIENT_ENV_EXPOSURE_RE = re.compile(r"\b((?:NEXT_PUBLIC|VITE|REACT_APP)_[A-Z0-9_]+)\b")
+_SAFE_CLIENT_ENV_MARKERS = ("PUBLISHABLE", "ANON_KEY", "PUBLIC_KEY")
+_NON_SECRET_URL_SUFFIXES = ("_URL", "_URI", "_ENDPOINT", "_PATH", "_ROUTE", "_LINK", "_PAGE")
+_NON_SECRET_META_SUFFIXES = (
+    "_LABEL",
+    "_TEXT",
+    "_TITLE",
+    "_PLACEHOLDER",
+    "_ENABLED",
+    "_DISABLED",
+    "_HEADER",
+    "_NAME",
+    "_TIMEOUT",
+    "_TTL",
+    "_EXPIRY",
 )
-_SAFE_CLIENT_ENV_MARKERS = ("PUBLISHABLE", "ANON_KEY", "PUBLIC_KEY", "APP_URL", "API_URL")
+_SENSITIVE_CLIENT_FULL_MARKERS = (
+    "DATABASE_URL",
+    "DB_URL",
+    "CONNECTION_URL",
+    "SERVICE_ROLE",
+    "PRIVATE_KEY",
+    "CLIENT_SECRET",
+    "JWT_SECRET",
+    "SIGNING_KEY",
+    "WEBHOOK_SECRET",
+    "ACCESS_KEY",
+    "API_KEY",
+    "APIKEY",
+    "ADMIN_KEY",
+    "ADMIN_TOKEN",
+    "SECRET_KEY",
+)
+_SENSITIVE_CLIENT_TOKENS = ("SECRET", "PASSWORD", "PASSWD", "PWD", "TOKEN", "CREDENTIAL", "PRIVATE")
 
 # Linear-time LHS assignment matcher for bare identifiers or quoted JSON/object property keys.
 _ASSIGNMENT_LHS_RE = re.compile(
     r"""(?<![A-Za-z0-9_])(?:(["'])([A-Za-z_][A-Za-z0-9_-]*)\1|([A-Za-z_][A-Za-z0-9_]*))\s*[:=]\s*"""
 )
 _SENSITIVE_ASSIGNMENT_KEY_RE = re.compile(
-    r"(?:api_?key|secret(?:_?key)?|auth_?token|access_?token|refresh_?token|"
-    r"private_?key|jwt_?secret|signing_?key|client_?secret|encryption_?key|"
-    r"webhook_?secret|password|passwd)",
+    r"(?:api_?key|secret(?:_?key)?|private_?key|jwt_?secret|signing_?key|"
+    r"client_?secret|encryption_?key|webhook_?secret|password|passwd|token)",
     re.IGNORECASE,
 )
 
@@ -80,7 +105,9 @@ _SIGNATURE_RULES: tuple[SecretPatternRule, ...] = (
         rule_id="SEC_PRIVATE_KEY",
         title="Private cryptographic key committed to repository",
         severity="critical",
-        pattern=re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----"),
+        pattern=re.compile(
+            r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----[^\"'\r\n]*"
+        ),
         description="A PEM or OpenSSH private key block was found in version-controlled source.",
         remediation=(
             "Remove the private key from Git history, revoke/rotate the key pair, and load it "
@@ -351,7 +378,7 @@ def _extract_inline_rhs_value(line: str, var_end: int) -> tuple[bool, str, str]:
 
     rhs = after_key[assign_match.end() :].strip()
     if not rhs:
-        return True, "", ""
+        return False, "", ""
 
     if rhs[0] in {'"', "'", "`"}:
         extracted = _extract_quoted_value(rhs, 0)
@@ -366,6 +393,31 @@ def _extract_inline_rhs_value(line: str, var_end: int) -> tuple[bool, str, str]:
     return False, "", ""
 
 
+def _is_sensitive_client_env_name(var_name: str) -> bool:
+    upper_name = var_name.upper()
+    if any(marker in upper_name for marker in _SAFE_CLIENT_ENV_MARKERS):
+        return False
+    if any(marker in upper_name for marker in _SENSITIVE_CLIENT_FULL_MARKERS):
+        return True
+    if upper_name.endswith(_NON_SECRET_URL_SUFFIXES) or upper_name.endswith(
+        _NON_SECRET_META_SUFFIXES
+    ):
+        return False
+
+    _, _, suffix = upper_name.partition("_")
+    if upper_name.startswith("NEXT_PUBLIC_"):
+        suffix = upper_name[len("NEXT_PUBLIC_") :]
+    elif upper_name.startswith("REACT_APP_"):
+        suffix = upper_name[len("REACT_APP_") :]
+    elif upper_name.startswith("VITE_"):
+        suffix = upper_name[len("VITE_") :]
+
+    parts = set(suffix.split("_"))
+    return any(tok in parts for tok in _SENSITIVE_CLIENT_TOKENS) or any(
+        suffix.endswith(f"_{tok}") or suffix == tok for tok in _SENSITIVE_CLIENT_TOKENS
+    )
+
+
 def _scan_client_env_exposure(
     line_number: int,
     line: str,
@@ -376,8 +428,7 @@ def _scan_client_env_exposure(
 
     for match in _CLIENT_ENV_EXPOSURE_RE.finditer(line):
         var_name = match.group(1)
-        upper_name = var_name.upper()
-        if any(marker in upper_name for marker in _SAFE_CLIENT_ENV_MARKERS):
+        if not _is_sensitive_client_env_name(var_name):
             continue
 
         if env_match and env_match.group(1) == var_name:
