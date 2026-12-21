@@ -2,7 +2,9 @@ from datetime import UTC, datetime
 from typing import Annotated
 
 import httpx
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from app.fetcher import (
@@ -28,6 +30,23 @@ app = FastAPI(
     version="0.1.0",
     description="Deterministic and AI-assisted security scanner for web app repositories.",
 )
+
+
+@app.exception_handler(RequestValidationError)
+def validation_exception_handler(
+    _request: Request,
+    exc: RequestValidationError,
+) -> JSONResponse:
+    """Return 422 validation errors without echoing sensitive request input fields."""
+    sanitized_errors = [
+        {
+            "loc": err.get("loc"),
+            "msg": err.get("msg"),
+            "type": err.get("type"),
+        }
+        for err in exc.errors()
+    ]
+    return JSONResponse(status_code=422, content={"detail": sanitized_errors})
 
 
 def get_http_client() -> httpx.Client | None:
