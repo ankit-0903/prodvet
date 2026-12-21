@@ -289,3 +289,38 @@ def test_scan_secrets_regression_edge_cases(tmp_path: Path) -> None:
         assert key1 not in evidence
         assert key2 not in evidence
         assert aws_k not in evidence
+
+
+def test_scan_secrets_detects_client_passwords_tokens_and_multiline_json(tmp_path: Path) -> None:
+    (tmp_path / ".env.client").write_text(
+        "\n".join(
+            [
+                "VITE_PASSWORD=realClientPassword123",
+                "NEXT_PUBLIC_DB_PASSWORD=dbPasswordValue456",
+                "REACT_APP_PRIVATE_TOKEN=privateClientToken789",
+                "NEXT_PUBLIC_PASSWORD_RESET_URL=https://prodvet.dev/reset-password",
+                "NEXT_PUBLIC_TOKEN_ENDPOINT=https://auth.prodvet.dev/token",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "multiline.json").write_text(
+        '{\n  "NEXT_PUBLIC_API_KEY":\n    "non_placeholder_token_987654321"\n}\n',
+        encoding="utf-8",
+    )
+
+    findings = scan_secrets(walk_source_files(tmp_path))
+
+    client_env_findings = [item for item in findings if item.rule_id == "SEC_NEXT_PUBLIC_SECRET"]
+    titles = "\n".join(item.title for item in client_env_findings)
+
+    assert "VITE_PASSWORD" in titles
+    assert "NEXT_PUBLIC_DB_PASSWORD" in titles
+    assert "REACT_APP_PRIVATE_TOKEN" in titles
+    assert "NEXT_PUBLIC_API_KEY" in titles
+    assert "PASSWORD_RESET_URL" not in titles
+    assert "TOKEN_ENDPOINT" not in titles
+    assert any(item.file_path == "multiline.json" for item in client_env_findings)
+    for secret in ("realClientPassword123", "dbPasswordValue456", "privateClientToken789"):
+        assert all(secret not in (item.evidence_redacted or "") for item in client_env_findings)
