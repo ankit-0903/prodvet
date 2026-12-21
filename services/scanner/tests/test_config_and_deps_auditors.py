@@ -205,3 +205,97 @@ def test_scan_dependencies_audits_pyproject_missing_lockfile_and_poetry_wildcard
     findings = scan_dependencies(walk_source_files(tmp_path))
     rules = {item.rule_id for item in findings}
     assert {"DEP_MISSING_LOCKFILE", "DEP_UNPINNED_REQUIREMENT", "DEP_WILDCARD_VERSION"} <= rules
+
+
+def test_config_and_deps_regression_pr24_edge_cases(tmp_path: Path) -> None:
+    import time
+
+    # 1. Config: long repeated app.run( line parses cleanly without quadratic regex stall
+    # 2. Config: multiline FastAPI CORSMiddleware with >5 blank lines stays critical
+    # 3. Config: multiline app.run(\n debug=True\n) caught; requests password redacted in evidence
+    (tmp_path / "service.py").write_text(
+        "\n".join(
+            [
+                'EXAMPLE = "' + ("app.run(" * 4000) + '"',
+                "app.add_middleware(",
+                "    CORSMiddleware,",
+                "    allow_origins=[",
+                '        "*",',
+                "    ],",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "    allow_credentials=True,",
+                ")",
+                'requests.get("https://svc_user:TopSecretPass99!@internal.api", verify=False)',
+                "app.run(",
+                '    host="127.0.0.1",',
+                "    debug=True,",
+                ")",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 4. Deps: --index-url http:// in requirements.txt caught; password redacted
+    req_app = tmp_path / "req_app"
+    req_app.mkdir()
+    (req_app / "requirements-prod.txt").write_text(
+        "--index-url http://ci_user:PkgPass123!@pypi.insecure.local/simple\nfastapi==0.115.0\n",
+        encoding="utf-8",
+    )
+
+    # 5. Deps: optional-dependencies, dependency-groups, Poetry table version="*" and dict url="http://"
+    py_app = tmp_path / "py_app"
+    py_app.mkdir()
+    (py_app / "pyproject.toml").write_text(
+        "\n".join(
+            [
+                "[project]",
+                'name = "ext-app"',
+                "[project.optional-dependencies]",
+                'dev = ["ruff"]',
+                "[dependency-groups]",
+                'lint = ["mypy"]',
+                "[tool.poetry.dependencies]",
+                'python = "^3.11"',
+                'requests = { version = "*" }',
+                'legacy = { url = "http://user:PoetryPass456@pkg.insecure.local/a.whl" }',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 6. Deps: deeply nested pyproject.toml triggers DEP_INVALID_MANIFEST instead of RecursionError
+    nested_dir = tmp_path / "deep_toml"
+    nested_dir.mkdir()
+    (nested_dir / "pyproject.toml").write_text(
+        "a = " + ("[" * 2500) + ("]" * 2500),
+        encoding="utf-8",
+    )
+
+    files = walk_source_files(tmp_path)
+    start = time.monotonic()
+    cfg_findings = scan_config(files)
+    elapsed = time.monotonic() - start
+    assert elapsed < 2.0
+
+    cfg_rules = {item.rule_id for item in cfg_findings}
+    expected_cfg = {"CFG_CORS_WILDCARD_CREDENTIALS", "CFG_TLS_VERIFY_DISABLED", "CFG_DEBUG_ENABLED"}
+    assert expected_cfg <= cfg_rules
+    assert all("TopSecretPass99!" not in (item.evidence_redacted or "") for item in cfg_findings)
+
+    dep_findings = scan_dependencies(files)
+    dep_rules = {(item.file_path, item.rule_id) for item in dep_findings}
+    assert ("req_app/requirements-prod.txt", "DEP_INSECURE_REGISTRY_URL") in dep_rules
+    assert ("py_app/pyproject.toml", "DEP_MISSING_LOCKFILE") in dep_rules
+    assert ("py_app/pyproject.toml", "DEP_UNPINNED_REQUIREMENT") in dep_rules
+    assert ("py_app/pyproject.toml", "DEP_WILDCARD_VERSION") in dep_rules
+    assert ("py_app/pyproject.toml", "DEP_INSECURE_REGISTRY_URL") in dep_rules
+    assert ("deep_toml/pyproject.toml", "DEP_INVALID_MANIFEST") in dep_rules
+    for secret in ("PkgPass123!", "PoetryPass456"):
+        assert all(secret not in (item.evidence_redacted or "") for item in dep_findings)
