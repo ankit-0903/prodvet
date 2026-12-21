@@ -144,6 +144,59 @@ _COMMON_SECRET_TOKEN_RE = re.compile(
     r"|AIza[0-9A-Za-z_-]{35}"
     r")\b"
 )
+_GENERIC_ASSIGNMENT_LHS_RE = re.compile(
+    r"""(?<![A-Za-z0-9_])(?:(["'])([A-Za-z_][A-Za-z0-9_-]*)\1|([A-Za-z_][A-Za-z0-9_]*))\s*[:=]\s*"""
+)
+_GENERIC_SECRET_KEY_RE = re.compile(
+    r"(?:api_?key|secret|password|passwd|pwd|private_?key|signing_?key|token)",
+    re.IGNORECASE,
+)
+
+
+def _extract_generic_assigned_secrets(line: str) -> list[str]:
+    if "=" not in line and ":" not in line:
+        return []
+    found: list[str] = []
+    for match in _GENERIC_ASSIGNMENT_LHS_RE.finditer(line):
+        key_name = match.group(2) or match.group(3)
+        if not key_name or not _GENERIC_SECRET_KEY_RE.search(key_name):
+            continue
+        rhs = line[match.end() :].lstrip()
+        if not rhs:
+            continue
+        if rhs[0] in {'"', "'", "`"}:
+            quote = rhs[0]
+            escaped = False
+            chars: list[str] = []
+            idx = 1
+            while idx < len(rhs):
+                ch = rhs[idx]
+                if escaped:
+                    chars.append(ch)
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == quote:
+                    raw_span = rhs[1:idx]
+                    val = "".join(chars).strip()
+                    if val and not is_placeholder_value(val):
+                        found.extend([raw_span, val])
+                    break
+                else:
+                    chars.append(ch)
+                idx += 1
+        else:
+            tok = re.split(r"[\s,;}\]]+", rhs, maxsplit=1)[0]
+            if (
+                tok
+                and not is_placeholder_value(tok)
+                and tok.lower() not in {"true", "false"}
+                and "." not in tok
+                and "(" not in tok
+                and not tok.startswith("$")
+            ):
+                found.append(tok)
+    return found
 
 
 def sanitize_evidence_line(
@@ -157,4 +210,5 @@ def sanitize_evidence_line(
     for pattern in (_EMBEDDED_URI_PASS_RE, _INLINE_AUTH_RE, _COMMON_SECRET_TOKEN_RE):
         for match in pattern.finditer(line):
             discovered.append(match.group(1))
+    discovered.extend(_extract_generic_assigned_secrets(line))
     return redact_line_snippet(line, discovered, max_length=max_length)
