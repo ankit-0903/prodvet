@@ -80,7 +80,7 @@ class FindingCreate(BaseModel):
     severity: Severity
     title: str = Field(..., min_length=1, max_length=200)
     description: str = Field(..., min_length=1)
-    file_path: str = Field(..., min_length=1, max_length=500)
+    file_path: str = Field(..., min_length=1, max_length=4096)
     line_number: int | None = Field(default=None, ge=1)
     evidence_redacted: str | None = Field(default=None, max_length=1000)
     remediation: str = Field(..., min_length=1)
