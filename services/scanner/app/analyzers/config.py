@@ -1,7 +1,8 @@
+import ast
 import re
 from pathlib import PurePosixPath
 
-from app.redaction import redact_line_snippet
+from app.redaction import sanitize_evidence_line
 from app.schemas import FindingCreate, Severity
 from app.walker import ScannedFile
 
@@ -36,21 +37,20 @@ _SKIPPED_FILENAMES = {
 }
 _ENV_TEMPLATE_SUFFIXES = (".example", ".sample", ".template", ".dist")
 
-_CORS_WILDCARD_RE = re.compile(
-    r"(?:"
-    r"\borigin\s*:\s*(?:[\"']\*[\"']|\[\s*[\"']\*[\"']\s*\]|true\b)"
-    r"|\ballow_origins\s*=\s*\[\s*[\"']\*[\"']\s*\]"
-    r"|\bCORS_ALLOW_ALL_ORIGINS\s*=\s*True\b"
-    r"|\bCORS_ORIGIN_ALLOW_ALL\s*=\s*True\b"
-    r"|Access-Control-Allow-Origin[\"']?\s*[:=]\s*[\"']\*[\"']"
-    r"|Access-Control-Allow-Origin:\s*\*"
-    r")"
+_CORS_HEADER_WILDCARD_RE = re.compile(
+    r"(?:Access-Control-Allow-Origin[\"']?\s*[:=]\s*[\"']\*[\"']|Access-Control-Allow-Origin\s*:\s*\*|"
+    r"add_header\s+Access-Control-Allow-Origin\s+[\"']?\*[\"']?)"
+)
+_CORS_JS_CALL_RE = re.compile(r"\bcors\s*\(")
+_CORS_ORIGIN_WILDCARD_RE = re.compile(
+    r"\borigin\s*:\s*(?:[\"']\*[\"']|\[\s*[\"']\*[\"']\s*\]|true\b)",
+    re.DOTALL,
 )
 _CORS_CREDENTIALS_RE = re.compile(
     r"(?:"
     r"\b(?:allow_)?credentials\s*[:=]\s*(?:true|True|[\"']true[\"'])"
-    r"|\bCORS_ALLOW_CREDENTIALS\s*=\s*True\b"
     r"|Access-Control-Allow-Credentials[\"']?\s*[:=]\s*[\"']true[\"']"
+    r"|Access-Control-Allow-Credentials\s*:\s*true\b"
     r")"
 )
 _BARE_EXPRESS_CORS_RE = re.compile(r"\.use\(\s*cors\(\s*\)\s*\)")
@@ -62,14 +62,6 @@ _TLS_DISABLE_RE = re.compile(
     r"|\bssl\._create_unverified_context\b"
     r"|\bssl\.CERT_NONE\b"
     r")"
-)
-_PY_VERIFY_FALSE_RE = re.compile(r"\bverify\s*=\s*False\b")
-_PY_HTTP_CONTEXT_RE = re.compile(
-    r"\b(?:requests|httpx|Session|Client|AsyncClient|urllib3|get|post|put|patch|delete|request)\b"
-)
-
-_PY_DEBUG_TRUE_RE = re.compile(
-    r"(?:^\s*DEBUG\s*=\s*True\b|\b(?:app|uvicorn)\.run\([^)]*\b(?:debug|reload)\s*=\s*True\b)"
 )
 _ENV_DEBUG_TRUE_RE = re.compile(
     r"^\s*(?:export\s+)?(?:DEBUG|FLASK_DEBUG|DJANGO_DEBUG|NEXT_PUBLIC_DEBUG)\s*=\s*(?:1|true|yes)\s*(?:#.*)?$",
@@ -122,10 +114,245 @@ def _is_comment_line(line: str) -> bool:
     return not stripped or stripped.startswith(("#", "//", "/*", "*"))
 
 
-def _window_text(lines: list[str], index: int, radius: int = 5) -> str:
+def _window_text(lines: list[str], index: int, radius: int = 4) -> str:
     start = max(0, index - radius)
     end = min(len(lines), index + radius + 1)
     return "\n".join(lines[start:end])
+
+
+def _extract_balanced_call_block(
+    lines: list[str],
+    start_idx: int,
+    open_char: str = "(",
+    close_char: str = ")",
+    max_lines: int = 40,
+) -> tuple[str, int]:
+    """Extract a balanced delimiter block starting at start_idx, returning (block_text, end_idx)."""
+    depth = 0
+    seen_open = False
+    collected: list[str] = []
+    end_idx = min(len(lines), start_idx + max_lines)
+
+    for idx in range(start_idx, end_idx):
+        line = lines[idx]
+        collected.append(line)
+        for ch in line:
+            if ch == open_char:
+                depth += 1
+                seen_open = True
+            elif ch == close_char and seen_open:
+                depth -= 1
+                if depth <= 0:
+                    return "\n".join(collected), idx
+    return "\n".join(collected), end_idx - 1
+
+
+def _ast_const_bool(node: ast.AST) -> bool | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, bool):
+        return node.value
+    return None
+
+
+def _ast_contains_wildcard(node: ast.AST) -> bool:
+    if isinstance(node, ast.Constant) and node.value == "*":
+        return True
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return any(isinstance(elt, ast.Constant) and elt.value == "*" for elt in node.elts)
+    return False
+
+
+def _audit_python_ast(
+    content: str,
+    rel_path: str,
+    lines: list[str],
+    is_test: bool,
+    add_finding: callable,  # type: ignore[valid-type]
+) -> None:
+    """Inspect Python AST for multiline CORS, TLS verify=False, and debug=True settings."""
+    try:
+        tree = ast.parse(content)
+    except (SyntaxError, RecursionError, ValueError):
+        return
+
+    cors_allow_all_lines: list[int] = []
+    django_cors_creds = False
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    if target.id == "DEBUG" and _ast_const_bool(node.value) is True and not is_test:
+                        line_txt = lines[node.lineno - 1] if node.lineno <= len(lines) else ""
+                        add_finding(
+                            rule_id="CFG_DEBUG_ENABLED",
+                            severity="high",
+                            title="Application debug mode hardcoded or enabled",
+                            description=(
+                                "Running with DEBUG/reload enabled exposes stack traces, "
+                                "interactive debuggers, or internal configuration details."
+                            ),
+                            file_path=rel_path,
+                            line_number=node.lineno,
+                            line=line_txt,
+                            remediation=(
+                                "Default debug mode to False/off and enable it strictly in local "
+                                "development via environment configuration."
+                            ),
+                        )
+                    elif (
+                        target.id in {"CORS_ALLOW_ALL_ORIGINS", "CORS_ORIGIN_ALLOW_ALL"}
+                        and _ast_const_bool(node.value) is True
+                    ):
+                        cors_allow_all_lines.append(node.lineno)
+                    elif (
+                        target.id == "CORS_ALLOW_CREDENTIALS"
+                        and _ast_const_bool(node.value) is True
+                    ):
+                        django_cors_creds = True
+
+        elif isinstance(node, ast.Call):
+            func_name = ""
+            if isinstance(node.func, ast.Attribute):
+                func_name = node.func.attr
+            elif isinstance(node.func, ast.Name):
+                func_name = node.func.id
+
+            kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+
+            # Debug flags in app.run(..., debug=True) or uvicorn.run(..., reload=True)
+            if (
+                not is_test
+                and func_name == "run"
+                and (
+                    _ast_const_bool(kw_map.get("debug", ast.Constant(False))) is True
+                    or _ast_const_bool(kw_map.get("reload", ast.Constant(False))) is True
+                )
+            ):
+                arg_node = kw_map.get("debug") or kw_map.get("reload") or node
+                ln = getattr(arg_node, "lineno", node.lineno)
+                line_txt = lines[ln - 1] if ln <= len(lines) else ""
+                add_finding(
+                    rule_id="CFG_DEBUG_ENABLED",
+                    severity="high",
+                    title="Application debug mode hardcoded or enabled",
+                    description=(
+                        "Running with DEBUG/reload enabled exposes stack traces, interactive "
+                        "debuggers, or internal configuration details."
+                    ),
+                    file_path=rel_path,
+                    line_number=ln,
+                    line=line_txt,
+                    remediation=(
+                        "Default debug mode to False/off and enable it strictly in local "
+                        "development via environment configuration."
+                    ),
+                )
+
+            # FastAPI / Starlette CORSMiddleware or add_middleware(CORSMiddleware, ...)
+            if "allow_origins" in kw_map and _ast_contains_wildcard(kw_map["allow_origins"]):
+                allow_creds = (
+                    _ast_const_bool(kw_map.get("allow_credentials", ast.Constant(False))) is True
+                )
+                origin_node = kw_map["allow_origins"]
+                ln = getattr(origin_node, "lineno", node.lineno)
+                line_txt = lines[ln - 1] if ln <= len(lines) else ""
+                if allow_creds:
+                    add_finding(
+                        rule_id="CFG_CORS_WILDCARD_CREDENTIALS",
+                        severity="critical",
+                        title="Wildcard CORS origin combined with credentials",
+                        description=(
+                            "Allowing wildcard or reflected CORS origins alongside credentials "
+                            "lets arbitrary third-party origins read authenticated responses."
+                        ),
+                        file_path=rel_path,
+                        line_number=ln,
+                        line=line_txt,
+                        remediation=(
+                            "Replace wildcard/reflected CORS origins with an explicit allowlist "
+                            "of trusted frontend origins before enabling credentials."
+                        ),
+                    )
+                else:
+                    add_finding(
+                        rule_id="CFG_CORS_WILDCARD",
+                        severity="high",
+                        title="Permissive wildcard CORS configuration",
+                        description="CORS is configured with a wildcard or unrestricted origin.",
+                        file_path=rel_path,
+                        line_number=ln,
+                        line=line_txt,
+                        remediation=(
+                            "Restrict CORS origins to an explicit allowlist of domains for each "
+                            "deployment environment."
+                        ),
+                    )
+
+            # TLS verify=False on HTTP client calls (requests/httpx/urllib)
+            if (
+                "verify" in kw_map
+                and _ast_const_bool(kw_map["verify"]) is False
+                and func_name
+                in {
+                    "get",
+                    "post",
+                    "put",
+                    "patch",
+                    "delete",
+                    "head",
+                    "request",
+                    "Client",
+                    "AsyncClient",
+                    "Session",
+                }
+            ):
+                verify_node = kw_map["verify"]
+                ln = getattr(verify_node, "lineno", node.lineno)
+                line_txt = lines[ln - 1] if ln <= len(lines) else ""
+                add_finding(
+                    rule_id="CFG_TLS_VERIFY_DISABLED",
+                    severity="critical",
+                    title="TLS certificate verification disabled",
+                    description=(
+                        "Disabling SSL/TLS certificate validation exposes outbound requests to "
+                        "man-in-the-middle interception and credential theft."
+                    ),
+                    file_path=rel_path,
+                    line_number=ln,
+                    line=line_txt,
+                    remediation=(
+                        "Re-enable strict TLS certificate verification and configure custom CA "
+                        "bundles if connecting to private internal services."
+                    ),
+                )
+
+    for ln in cors_allow_all_lines:
+        line_txt = lines[ln - 1] if ln <= len(lines) else ""
+        if django_cors_creds:
+            add_finding(
+                rule_id="CFG_CORS_WILDCARD_CREDENTIALS",
+                severity="critical",
+                title="Wildcard CORS origin combined with credentials",
+                description=(
+                    "CORS_ALLOW_ALL_ORIGINS combined with CORS_ALLOW_CREDENTIALS exposes "
+                    "authenticated API responses to any origin."
+                ),
+                file_path=rel_path,
+                line_number=ln,
+                line=line_txt,
+                remediation="Set CORS_ALLOWED_ORIGINS to trusted domains.",
+            )
+        else:
+            add_finding(
+                rule_id="CFG_CORS_WILDCARD",
+                severity="high",
+                title="Permissive wildcard CORS configuration",
+                description="CORS is configured with a wildcard or unrestricted origin policy.",
+                file_path=rel_path,
+                line_number=ln,
+                line=line_txt,
+                remediation="Restrict CORS origins to an explicit allowlist of domains.",
+            )
 
 
 def scan_config(files: list[ScannedFile]) -> list[FindingCreate]:
@@ -153,11 +380,11 @@ def scan_config(files: list[ScannedFile]) -> list[FindingCreate]:
                 rule_id=rule_id,
                 category="config",
                 severity=severity,
-                title=title,
+                title=title[:200],
                 description=description,
                 file_path=file_path,
                 line_number=line_number,
-                evidence_redacted=redact_line_snippet(line),
+                evidence_redacted=sanitize_evidence_line(line),
                 remediation=remediation,
             )
         )
@@ -182,71 +409,118 @@ def scan_config(files: list[ScannedFile]) -> list[FindingCreate]:
         express_line_num: int | None = None
         express_line_text = ""
 
-        for idx, line in enumerate(lines):
+        if is_python:
+            _audit_python_ast(content, rel_path, lines, is_test, _add)
+
+        idx = 0
+        while idx < len(lines):
+            line = lines[idx]
             if _is_comment_line(line):
+                idx += 1
                 continue
 
             line_number = idx + 1
 
-            # 1. CORS wildcard & credential escalation
-            if _CORS_WILDCARD_RE.search(line):
-                nearby = _window_text(lines, idx, radius=4)
-                if _CORS_CREDENTIALS_RE.search(nearby):
-                    _add(
-                        rule_id="CFG_CORS_WILDCARD_CREDENTIALS",
-                        severity="critical",
-                        title="Wildcard CORS origin combined with credentials",
-                        description=(
-                            "Allowing wildcard or reflected CORS origins alongside credentials "
-                            "lets arbitrary third-party origins read authenticated responses."
-                        ),
-                        file_path=rel_path,
-                        line_number=line_number,
-                        line=line,
-                        remediation=(
-                            "Replace wildcard/reflected CORS origins with an explicit allowlist "
-                            "of trusted frontend origins before enabling credentials."
-                        ),
-                    )
-                else:
+            # 1. JS/TS/Header CORS wildcard & credential escalation across full config blocks
+            if not is_python:
+                if _BARE_EXPRESS_CORS_RE.search(line):
                     _add(
                         rule_id="CFG_CORS_WILDCARD",
-                        severity="high",
-                        title="Permissive wildcard CORS configuration",
+                        severity="medium",
+                        title="Express cors() middleware enabled without origin allowlist",
                         description=(
-                            "CORS is configured with a wildcard or unrestricted origin policy."
+                            "Calling cors() with no options defaults to "
+                            "Access-Control-Allow-Origin: *."
                         ),
                         file_path=rel_path,
                         line_number=line_number,
                         line=line,
                         remediation=(
-                            "Restrict CORS origins to an explicit allowlist of domains for each "
-                            "deployment environment."
+                            "Pass explicit options to cors({ origin: allowedOrigins }) instead of "
+                            "using unrestricted defaults."
                         ),
                     )
-            elif _BARE_EXPRESS_CORS_RE.search(line):
-                _add(
-                    rule_id="CFG_CORS_WILDCARD",
-                    severity="medium",
-                    title="Express cors() middleware enabled without origin allowlist",
-                    description=(
-                        "Calling cors() with no options defaults to Access-Control-Allow-Origin: *."
-                    ),
-                    file_path=rel_path,
-                    line_number=line_number,
-                    line=line,
-                    remediation=(
-                        "Pass explicit options to cors({ origin: allowedOrigins }) instead of "
-                        "using unrestricted defaults."
-                    ),
-                )
+                elif _CORS_JS_CALL_RE.search(line):
+                    block, end_idx = _extract_balanced_call_block(lines, idx, "(", ")")
+                    if _CORS_ORIGIN_WILDCARD_RE.search(block):
+                        origin_line = next(
+                            (
+                                block_idx + idx + 1
+                                for block_idx, b_line in enumerate(block.splitlines())
+                                if "origin" in b_line
+                            ),
+                            line_number,
+                        )
+                        origin_txt = lines[origin_line - 1]
+                        if _CORS_CREDENTIALS_RE.search(block):
+                            _add(
+                                rule_id="CFG_CORS_WILDCARD_CREDENTIALS",
+                                severity="critical",
+                                title="Wildcard CORS origin combined with credentials",
+                                description=(
+                                    "Allowing wildcard or reflected CORS origins alongside "
+                                    "credentials lets arbitrary origins read authenticated data."
+                                ),
+                                file_path=rel_path,
+                                line_number=origin_line,
+                                line=origin_txt,
+                                remediation=(
+                                    "Replace wildcard/reflected CORS origins with an explicit "
+                                    "allowlist before enabling credentials."
+                                ),
+                            )
+                        else:
+                            _add(
+                                rule_id="CFG_CORS_WILDCARD",
+                                severity="high",
+                                title="Permissive wildcard CORS configuration",
+                                description=(
+                                    "CORS is configured with a wildcard or unrestricted origin."
+                                ),
+                                file_path=rel_path,
+                                line_number=origin_line,
+                                line=origin_txt,
+                                remediation=(
+                                    "Restrict CORS origins to an explicit allowlist of domains."
+                                ),
+                            )
+                elif _CORS_HEADER_WILDCARD_RE.search(line) or (
+                    _CORS_ORIGIN_WILDCARD_RE.search(line)
+                ):
+                    nearby = _window_text(lines, idx, radius=6)
+                    if _CORS_CREDENTIALS_RE.search(nearby):
+                        _add(
+                            rule_id="CFG_CORS_WILDCARD_CREDENTIALS",
+                            severity="critical",
+                            title="Wildcard CORS origin combined with credentials",
+                            description=(
+                                "Allowing wildcard or reflected CORS origins alongside credentials "
+                                "lets arbitrary third-party origins read authenticated responses."
+                            ),
+                            file_path=rel_path,
+                            line_number=line_number,
+                            line=line,
+                            remediation=(
+                                "Replace wildcard/reflected CORS origins with an explicit "
+                                "allowlist before enabling credentials."
+                            ),
+                        )
+                    else:
+                        _add(
+                            rule_id="CFG_CORS_WILDCARD",
+                            severity="high",
+                            title="Permissive wildcard CORS configuration",
+                            description="CORS is configured with a wildcard origin policy.",
+                            file_path=rel_path,
+                            line_number=line_number,
+                            line=line,
+                            remediation=(
+                                "Restrict CORS origins to an explicit allowlist of domains."
+                            ),
+                        )
 
-            # 2. Disabled TLS certificate verification
-            if _TLS_DISABLE_RE.search(line) or (
-                is_python
-                and _PY_VERIFY_FALSE_RE.search(line)
-                and _PY_HTTP_CONTEXT_RE.search(_window_text(lines, idx, radius=3))
-            ):
+            # 2. Disabled TLS certificate verification (global/Node/SSL unverified patterns)
+            if _TLS_DISABLE_RE.search(line):
                 _add(
                     rule_id="CFG_TLS_VERIFY_DISABLED",
                     severity="critical",
@@ -264,32 +538,29 @@ def scan_config(files: list[ScannedFile]) -> list[FindingCreate]:
                     ),
                 )
 
-            # 3. Debug flags enabled (skip unit test files)
-            if not is_test:
-                if (is_dotenv and _ENV_DEBUG_TRUE_RE.search(line)) or (
-                    is_python and _PY_DEBUG_TRUE_RE.search(line)
-                ):
-                    _add(
-                        rule_id="CFG_DEBUG_ENABLED",
-                        severity="high",
-                        title="Application debug mode hardcoded or enabled",
-                        description=(
-                            "Running with DEBUG/reload enabled exposes stack traces, interactive "
-                            "debuggers, or internal configuration details."
-                        ),
-                        file_path=rel_path,
-                        line_number=line_number,
-                        line=line,
-                        remediation=(
-                            "Default debug mode to False/off and enable it strictly in local "
-                            "development via environment configuration."
-                        ),
-                    )
+            # 3. Dotenv debug flags (Python debug flags handled cleanly by AST above)
+            if not is_test and is_dotenv and _ENV_DEBUG_TRUE_RE.search(line):
+                _add(
+                    rule_id="CFG_DEBUG_ENABLED",
+                    severity="high",
+                    title="Application debug mode hardcoded or enabled",
+                    description=(
+                        "Running with DEBUG/reload enabled exposes stack traces, interactive "
+                        "debuggers, or internal configuration details."
+                    ),
+                    file_path=rel_path,
+                    line_number=line_number,
+                    line=line,
+                    remediation=(
+                        "Default debug mode to False/off and enable it strictly in local "
+                        "development via environment configuration."
+                    ),
+                )
 
             # 4. Insecure cookie flags
             if _COOKIE_HTTPONLY_FALSE_RE.search(line) or (
                 _COOKIE_SECURE_FALSE_RE.search(line)
-                and _COOKIE_CONTEXT_RE.search(_window_text(lines, idx, radius=4))
+                and _COOKIE_CONTEXT_RE.search(_window_text(lines, idx, radius=6))
             ):
                 _add(
                     rule_id="CFG_INSECURE_COOKIE",
@@ -352,6 +623,8 @@ def scan_config(files: list[ScannedFile]) -> list[FindingCreate]:
                 if _EXPRESS_APP_RE.search(line):
                     express_line_num = line_number
                     express_line_text = line
+
+            idx += 1
 
         if express_line_num is not None and not _EXPRESS_HELMET_RE.search(content):
             _add(

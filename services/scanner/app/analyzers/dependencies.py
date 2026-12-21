@@ -4,7 +4,7 @@ import tomllib
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 
-from app.redaction import redact_line_snippet
+from app.redaction import sanitize_evidence_line
 from app.schemas import FindingCreate, Severity
 from app.walker import ScannedFile
 
@@ -29,6 +29,10 @@ _WILDCARD_SPECS = {"*", "x", "X", "latest", "next", "canary", ">=0.0.0"}
 _VERSION_OP_RE = re.compile(r"(?:===|==|~=|>=|<=|!=|<|>|@)")
 _REQ_FILE_RE = re.compile(r"^requirements(?:[-_.][A-Za-z0-9_-]+)?\.txt$", re.IGNORECASE)
 _INSECURE_HTTP_RE = re.compile(r"\bhttp://[^\s\"']+", re.IGNORECASE)
+_PIP_SOURCE_OPTION_RE = re.compile(
+    r"^(?:--index-url|--extra-index-url|--find-links|-i|-f)(?:\s+|=)",
+    re.IGNORECASE,
+)
 _RISKY_SCRIPT_RE = re.compile(
     r"(?:\b(?:curl|wget|powershell|pwsh|Invoke-WebRequest)\b|\|\s*(?:sh|bash|zsh)\b)",
     re.IGNORECASE,
@@ -102,16 +106,19 @@ def _audit_package_json(
     lines = raw_text.splitlines()
     try:
         data = json.loads(raw_text)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
         add_finding(
             rule_id="DEP_INVALID_MANIFEST",
             severity="low",
-            title="Malformed package.json cannot be parsed",
-            description="package.json contains invalid JSON syntax and could not be audited.",
+            title="Malformed or deeply nested package.json cannot be parsed",
+            description=(
+                "package.json contains invalid JSON syntax or exceeds parser recursion bounds "
+                "and could not be audited."
+            ),
             file_path=manifest.rel_path,
             line_number=1,
-            evidence=redact_line_snippet(lines[0] if lines else manifest.rel_path),
-            remediation="Fix the JSON syntax error in package.json so tooling can validate deps.",
+            evidence=sanitize_evidence_line(lines[0] if lines else manifest.rel_path),
+            remediation="Fix the JSON structure in package.json so tooling can validate deps.",
         )
         return
 
@@ -136,7 +143,7 @@ def _audit_package_json(
             ),
             file_path=manifest.rel_path,
             line_number=1,
-            evidence=redact_line_snippet(manifest.rel_path),
+            evidence=sanitize_evidence_line(manifest.rel_path),
             remediation=(
                 "Generate and commit a deterministic lockfile (for example via npm install) to "
                 "pin transitive dependency versions."
@@ -168,7 +175,7 @@ def _audit_package_json(
                     ),
                     file_path=manifest.rel_path,
                     line_number=line_num,
-                    evidence=redact_line_snippet(snippet),
+                    evidence=sanitize_evidence_line(snippet),
                     remediation=(
                         f"Pin {pkg_name} to an explicit semver range (for example ^x.y.z) and "
                         "update the lockfile."
@@ -185,7 +192,7 @@ def _audit_package_json(
                     ),
                     file_path=manifest.rel_path,
                     line_number=line_num,
-                    evidence=redact_line_snippet(snippet),
+                    evidence=sanitize_evidence_line(snippet),
                     remediation="Switch the dependency URL to https:// or a verified registry.",
                 )
 
@@ -206,7 +213,7 @@ def _audit_package_json(
                     ),
                     file_path=manifest.rel_path,
                     line_number=line_num,
-                    evidence=redact_line_snippet(snippet),
+                    evidence=sanitize_evidence_line(snippet),
                     remediation=(
                         "Audit install hooks, remove remote curl/wget/shell scripts, and run "
                         "builds with --ignore-scripts in CI where possible."
@@ -225,7 +232,27 @@ def _audit_requirements_txt(
 
     for line_number, raw_line in enumerate(raw_text.splitlines(), start=1):
         stripped = raw_line.split("#", maxsplit=1)[0].strip()
-        if not stripped or stripped.startswith(("-", ".")):
+        if not stripped:
+            continue
+
+        if _PIP_SOURCE_OPTION_RE.match(stripped):
+            if _INSECURE_HTTP_RE.search(stripped):
+                add_finding(
+                    rule_id="DEP_INSECURE_REGISTRY_URL",
+                    severity="high",
+                    title="Plaintext http:// package index in requirements file",
+                    description=(
+                        "Python requirements option configures an unencrypted http:// package "
+                        "index or find-links URL."
+                    ),
+                    file_path=manifest.rel_path,
+                    line_number=line_number,
+                    evidence=sanitize_evidence_line(raw_line),
+                    remediation="Switch package index URLs to https:// with hash verification.",
+                )
+            continue
+
+        if stripped.startswith(("-", ".")):
             continue
 
         if _INSECURE_HTTP_RE.search(stripped):
@@ -236,12 +263,11 @@ def _audit_requirements_txt(
                 description="Python dependency file references an unencrypted http:// package URL.",
                 file_path=manifest.rel_path,
                 line_number=line_number,
-                evidence=redact_line_snippet(raw_line),
+                evidence=sanitize_evidence_line(raw_line),
                 remediation="Use https:// package index URLs with integrity hashes.",
             )
             continue
 
-        # Strip extras like pkg[standard] and environment markers like ; python_version >= "3.11"
         req_core = stripped.split(";", maxsplit=1)[0].strip()
         if "==*" in req_core.replace(" ", ""):
             add_finding(
@@ -251,7 +277,7 @@ def _audit_requirements_txt(
                 description=f"Requirement '{req_core[:80]}' uses an unrestricted wildcard version.",
                 file_path=manifest.rel_path,
                 line_number=line_number,
-                evidence=redact_line_snippet(raw_line),
+                evidence=sanitize_evidence_line(raw_line),
                 remediation="Pin an explicit package version constraint (== or ~=).",
             )
         elif not _VERSION_OP_RE.search(req_core):
@@ -265,9 +291,115 @@ def _audit_requirements_txt(
                 ),
                 file_path=manifest.rel_path,
                 line_number=line_number,
-                evidence=redact_line_snippet(raw_line),
+                evidence=sanitize_evidence_line(raw_line),
                 remediation="Add explicit version constraints (e.g. package==x.y.z) and lockfiles.",
             )
+
+
+def _audit_pep508_list(
+    dep_list: object,
+    manifest: ScannedFile,
+    lines: list[str],
+    add_finding: Callable[..., None],
+) -> bool:
+    """Audit a PEP 508 dependency list across project, optional, and group tables."""
+    if not isinstance(dep_list, list):
+        return False
+
+    has_any = False
+    for raw_dep in dep_list:
+        if not isinstance(raw_dep, str):
+            continue
+        has_any = True
+        core = raw_dep.split(";", maxsplit=1)[0].strip()
+        if not core:
+            continue
+        line_num = _find_line_number(lines, core)
+        snippet = lines[line_num - 1] if line_num else raw_dep
+        if _INSECURE_HTTP_RE.search(core):
+            add_finding(
+                rule_id="DEP_INSECURE_REGISTRY_URL",
+                severity="high",
+                title="Plaintext http:// package source in pyproject.toml",
+                description="pyproject.toml dependency uses an unencrypted http:// URL.",
+                file_path=manifest.rel_path,
+                line_number=line_num,
+                evidence=sanitize_evidence_line(snippet),
+                remediation="Use https:// for all package URLs.",
+            )
+        elif "==*" in core.replace(" ", ""):
+            add_finding(
+                rule_id="DEP_WILDCARD_VERSION",
+                severity="high",
+                title="Wildcard version constraint in pyproject.toml",
+                description=f"Dependency '{core[:80]}' uses an unrestricted wildcard.",
+                file_path=manifest.rel_path,
+                line_number=line_num,
+                evidence=sanitize_evidence_line(snippet),
+                remediation="Pin a concrete package version constraint and lockfile.",
+            )
+        elif not _VERSION_OP_RE.search(core):
+            add_finding(
+                rule_id="DEP_UNPINNED_REQUIREMENT",
+                severity="medium",
+                title="Unpinned dependency in pyproject.toml",
+                description=f"Dependency '{core[:80]}' omits any version constraint.",
+                file_path=manifest.rel_path,
+                line_number=line_num,
+                evidence=sanitize_evidence_line(snippet),
+                remediation="Specify a minimum/compatible version constraint and lockfile.",
+            )
+    return has_any
+
+
+def _audit_poetry_table(
+    poetry_deps: object,
+    table_label: str,
+    manifest: ScannedFile,
+    lines: list[str],
+    add_finding: Callable[..., None],
+) -> bool:
+    """Audit a Poetry dependency dictionary supporting both string and inline-table specs."""
+    if not isinstance(poetry_deps, dict):
+        return False
+
+    has_any = False
+    for pkg_name, raw_spec in poetry_deps.items():
+        if not isinstance(pkg_name, str) or pkg_name.lower() == "python":
+            continue
+        has_any = True
+        line_num = _find_line_number(lines, pkg_name)
+        fallback = f"{pkg_name} = {raw_spec!r}"
+        snippet = lines[line_num - 1] if line_num else fallback
+
+        if isinstance(raw_spec, dict):
+            url_val = raw_spec.get("url") or raw_spec.get("git")
+            if isinstance(url_val, str) and _INSECURE_HTTP_RE.search(url_val):
+                add_finding(
+                    rule_id="DEP_INSECURE_REGISTRY_URL",
+                    severity="high",
+                    title=f"Plaintext http:// source for Poetry package {pkg_name[:64]}",
+                    description=f"{pkg_name} in {table_label} uses an unencrypted http:// URL.",
+                    file_path=manifest.rel_path,
+                    line_number=line_num,
+                    evidence=sanitize_evidence_line(snippet),
+                    remediation="Switch package/git URLs to https://.",
+                )
+
+        version = raw_spec.get("version") if isinstance(raw_spec, dict) else raw_spec
+        if isinstance(version, str) and version.strip() in _WILDCARD_SPECS:
+            cleaned_ver = version.strip()
+            add_finding(
+                rule_id="DEP_WILDCARD_VERSION",
+                severity="high",
+                title=f"Wildcard Poetry dependency version for {pkg_name[:64]}",
+                description=f"{pkg_name} uses '{cleaned_ver}' in {table_label}.",
+                file_path=manifest.rel_path,
+                line_number=line_num,
+                evidence=sanitize_evidence_line(snippet),
+                remediation=f"Pin {pkg_name} to an explicit semver constraint.",
+            )
+    return has_any
 
 
 def _audit_pyproject(
@@ -283,27 +415,69 @@ def _audit_pyproject(
     lines = raw_text.splitlines()
     try:
         data = tomllib.loads(raw_text)
-    except tomllib.TOMLDecodeError:
+    except (tomllib.TOMLDecodeError, RecursionError):
         add_finding(
             rule_id="DEP_INVALID_MANIFEST",
             severity="low",
-            title="Malformed pyproject.toml cannot be parsed",
-            description="pyproject.toml contains invalid TOML syntax.",
+            title="Malformed or deeply nested pyproject.toml cannot be parsed",
+            description="pyproject.toml contains invalid TOML syntax or exceeds parser depth.",
             file_path=manifest.rel_path,
             line_number=1,
-            evidence=redact_line_snippet(lines[0] if lines else manifest.rel_path),
-            remediation="Fix the TOML syntax error in pyproject.toml.",
+            evidence=sanitize_evidence_line(lines[0] if lines else manifest.rel_path),
+            remediation="Fix the syntax or nesting in pyproject.toml.",
         )
         return
 
+    if not isinstance(data, dict):
+        return
+
+    has_deps = False
     project_tbl = data.get("project")
-    project_deps = project_tbl.get("dependencies", []) if isinstance(project_tbl, dict) else []
+    if isinstance(project_tbl, dict):
+        if _audit_pep508_list(project_tbl.get("dependencies"), manifest, lines, add_finding):
+            has_deps = True
+        opt_deps = project_tbl.get("optional-dependencies")
+        if isinstance(opt_deps, dict):
+            for group_deps in opt_deps.values():
+                if _audit_pep508_list(group_deps, manifest, lines, add_finding):
+                    has_deps = True
+
+    dep_groups = data.get("dependency-groups")
+    if isinstance(dep_groups, dict):
+        for group_deps in dep_groups.values():
+            if _audit_pep508_list(group_deps, manifest, lines, add_finding):
+                has_deps = True
+
     tool_tbl = data.get("tool")
-    poetry_tbl = tool_tbl.get("poetry", {}) if isinstance(tool_tbl, dict) else {}
-    poetry_deps = poetry_tbl.get("dependencies", {}) if isinstance(poetry_tbl, dict) else {}
-    has_deps = (isinstance(project_deps, list) and len(project_deps) > 0) or (
-        isinstance(poetry_deps, dict) and any(k.lower() != "python" for k in poetry_deps)
-    )
+    poetry_tbl = tool_tbl.get("poetry") if isinstance(tool_tbl, dict) else None
+    if isinstance(poetry_tbl, dict):
+        if _audit_poetry_table(
+            poetry_tbl.get("dependencies"),
+            "tool.poetry.dependencies",
+            manifest,
+            lines,
+            add_finding,
+        ):
+            has_deps = True
+        if _audit_poetry_table(
+            poetry_tbl.get("dev-dependencies"),
+            "tool.poetry.dev-dependencies",
+            manifest,
+            lines,
+            add_finding,
+        ):
+            has_deps = True
+        poetry_groups = poetry_tbl.get("group")
+        if isinstance(poetry_groups, dict):
+            for group_name, group_tbl in poetry_groups.items():
+                if isinstance(group_tbl, dict) and _audit_poetry_table(
+                    group_tbl.get("dependencies"),
+                    f"tool.poetry.group.{group_name}.dependencies",
+                    manifest,
+                    lines,
+                    add_finding,
+                ):
+                    has_deps = True
 
     if has_deps and not _has_lockfile_in_ancestors(
         manifest, _PYTHON_LOCKFILES, seen_rel_paths, allow_pinned_requirements=True
@@ -318,72 +492,9 @@ def _audit_pyproject(
             ),
             file_path=manifest.rel_path,
             line_number=1,
-            evidence=redact_line_snippet(manifest.rel_path),
+            evidence=sanitize_evidence_line(manifest.rel_path),
             remediation="Commit a lockfile (uv.lock or poetry.lock) for deterministic installs.",
         )
-
-    if isinstance(project_deps, list):
-        for raw_dep in project_deps:
-            if not isinstance(raw_dep, str):
-                continue
-            core = raw_dep.split(";", maxsplit=1)[0].strip()
-            if not core:
-                continue
-            line_num = _find_line_number(lines, core)
-            snippet = lines[line_num - 1] if line_num else raw_dep
-            if _INSECURE_HTTP_RE.search(core):
-                add_finding(
-                    rule_id="DEP_INSECURE_REGISTRY_URL",
-                    severity="high",
-                    title="Plaintext http:// package source in pyproject.toml",
-                    description="pyproject.toml dependency uses an unencrypted http:// URL.",
-                    file_path=manifest.rel_path,
-                    line_number=line_num,
-                    evidence=redact_line_snippet(snippet),
-                    remediation="Use https:// for all package URLs.",
-                )
-            elif "==*" in core.replace(" ", ""):
-                add_finding(
-                    rule_id="DEP_WILDCARD_VERSION",
-                    severity="high",
-                    title="Wildcard version constraint in pyproject.toml",
-                    description=f"Dependency '{core[:80]}' uses an unrestricted wildcard.",
-                    file_path=manifest.rel_path,
-                    line_number=line_num,
-                    evidence=redact_line_snippet(snippet),
-                    remediation="Pin a concrete package version constraint and lockfile.",
-                )
-            elif not _VERSION_OP_RE.search(core):
-                add_finding(
-                    rule_id="DEP_UNPINNED_REQUIREMENT",
-                    severity="medium",
-                    title="Unpinned dependency in pyproject.toml",
-                    description=f"Dependency '{core[:80]}' omits any version constraint.",
-                    file_path=manifest.rel_path,
-                    line_number=line_num,
-                    evidence=redact_line_snippet(snippet),
-                    remediation="Specify a minimum/compatible version constraint and lockfile.",
-                )
-
-    if isinstance(poetry_deps, dict):
-        for pkg_name, raw_spec in poetry_deps.items():
-            if not isinstance(pkg_name, str) or pkg_name.lower() == "python":
-                continue
-            if isinstance(raw_spec, str) and raw_spec.strip() in _WILDCARD_SPECS:
-                line_num = _find_line_number(lines, pkg_name)
-                snippet = lines[line_num - 1] if line_num else f'{pkg_name} = "{raw_spec}"'
-                add_finding(
-                    rule_id="DEP_WILDCARD_VERSION",
-                    severity="high",
-                    title=f"Wildcard Poetry dependency version for {pkg_name[:64]}",
-                    description=(
-                        f"{pkg_name} uses '{raw_spec.strip()}' in tool.poetry.dependencies."
-                    ),
-                    file_path=manifest.rel_path,
-                    line_number=line_num,
-                    evidence=redact_line_snippet(snippet),
-                    remediation=f"Pin {pkg_name} to an explicit semver constraint.",
-                )
 
 
 def scan_dependencies(files: list[ScannedFile]) -> list[FindingCreate]:
