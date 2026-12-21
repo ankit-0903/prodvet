@@ -7,10 +7,7 @@ from fastapi.testclient import TestClient
 
 from app.main import app, get_http_client
 from app.scanner import scan_directory
-
-_FIXTURES_DIR = Path(__file__).parent / "fixtures"
-_CLEAN_FIXTURE = _FIXTURES_DIR / "clean_repo"
-_VULN_FIXTURE = _FIXTURES_DIR / "vulnerable_repo"
+from tests.fixtures import build_clean_repo, build_vulnerable_repo
 
 
 def _archive_directory(source_dir: Path, top_prefix: str = "ankit-0903-sample-sha123") -> bytes:
@@ -18,13 +15,15 @@ def _archive_directory(source_dir: Path, top_prefix: str = "ankit-0903-sample-sh
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
         for file_path in sorted(source_dir.rglob("*")):
-            rel = file_path.relative_to(source_dir).as_posix()
-            tar.add(file_path, arcname=f"{top_prefix}/{rel}")
+            if file_path.is_file():
+                rel = file_path.relative_to(source_dir).as_posix()
+                tar.add(file_path, arcname=f"{top_prefix}/{rel}")
     return buf.getvalue()
 
 
-def test_scan_directory_clean_fixture_returns_production_ready() -> None:
-    result = scan_directory(_CLEAN_FIXTURE, owner="ankit-0903", repo="clean-sample")
+def test_scan_directory_clean_fixture_returns_production_ready(tmp_path: Path) -> None:
+    clean_dir = build_clean_repo(tmp_path / "clean_repo")
+    result = scan_directory(clean_dir, owner="ankit-0903", repo="clean-sample")
 
     assert result.files_scanned == 6
     assert result.risk_score == 0
@@ -33,8 +32,11 @@ def test_scan_directory_clean_fixture_returns_production_ready() -> None:
     assert "0 security findings" in result.summary
 
 
-def test_scan_directory_vulnerable_fixture_detects_all_categories_and_redacts() -> None:
-    result = scan_directory(_VULN_FIXTURE, owner="ankit-0903", repo="vuln-sample")
+def test_scan_directory_vulnerable_fixture_detects_all_categories_and_redacts(
+    tmp_path: Path,
+) -> None:
+    vuln_dir = build_vulnerable_repo(tmp_path / "vulnerable_repo")
+    result = scan_directory(vuln_dir, owner="ankit-0903", repo="vuln-sample")
 
     categories = {item.category for item in result.findings}
     rule_ids = {item.rule_id for item in result.findings}
@@ -67,9 +69,9 @@ def test_scan_directory_vulnerable_fixture_detects_all_categories_and_redacts() 
         assert secret not in serialized
 
 
-def test_post_scan_endpoint_runs_end_to_end_tarball_pipeline() -> None:
-    clean_tgz = _archive_directory(_CLEAN_FIXTURE)
-    vuln_tgz = _archive_directory(_VULN_FIXTURE)
+def test_post_scan_endpoint_runs_end_to_end_tarball_pipeline(tmp_path: Path) -> None:
+    clean_tgz = _archive_directory(build_clean_repo(tmp_path / "clean_repo"))
+    vuln_tgz = _archive_directory(build_vulnerable_repo(tmp_path / "vulnerable_repo"))
     caller_token = "ghp_" + "SyntheticCallerTokenForTestOnly99"
 
     def github_handler(request: httpx.Request) -> httpx.Response:
