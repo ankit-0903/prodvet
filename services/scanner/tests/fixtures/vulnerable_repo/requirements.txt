@@ -1,3 +1,0 @@
-fastapi
-pydantic==*
---index-url http://pkgs.insecure.example/simple
