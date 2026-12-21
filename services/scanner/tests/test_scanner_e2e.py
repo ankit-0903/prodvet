@@ -172,9 +172,26 @@ def test_post_scan_maps_fetcher_errors_and_validation_cleanly() -> None:
 
         invalid_resp = client.post(
             "/scan",
-            json={"owner": "../bad", "repo": "prodvet"},
+            json={"owner": "../bad", "repo": "prodvet", "github_token": caller_token},
         )
         assert invalid_resp.status_code == 422
+        assert caller_token not in invalid_resp.text
     finally:
         app.dependency_overrides.clear()
         mock_client.close()
+
+
+def test_scan_directory_redacts_generic_secret_on_same_line_as_debug_config(
+    tmp_path: Path,
+) -> None:
+    inline_secret = "InlineGenericSecretValue99!"
+    (tmp_path / "settings.py").write_text(
+        f'DEBUG = True; WEBHOOK_SECRET = "{inline_secret}"\n',
+        encoding="utf-8",
+    )
+
+    result = scan_directory(tmp_path, owner="ankit-0903", repo="mixed-line")
+
+    rules = {item.rule_id for item in result.findings}
+    assert {"CFG_DEBUG_ENABLED", "SEC_HIGH_ENTROPY_SECRET"} <= rules
+    assert inline_secret not in result.model_dump_json()
