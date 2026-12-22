@@ -26,7 +26,7 @@ _SQL_EXECUTE_METHODS = {"execute", "executemany", "executescript", "raw"}
 _SAFE_YAML_LOADERS = {"SafeLoader", "CSafeLoader"}
 _FRAMEWORK_SECRET_KEYS = {"SECRET_KEY", "JWT_SECRET_KEY", "JWT_SECRET", "FLASK_SECRET_KEY"}
 _APP_CONFIG_SECRET_KEYS = {"SECRET_KEY", "JWT_SECRET_KEY"}
-_SQL_KEYWORD_RE = re.compile(r"(?:^|\b)(?:select|insert|update|delete|drop|alter|with)\s")
+_SQL_KEYWORD_RE = re.compile(r"(?:^|\b)(?:select|insert|update|delete|drop|alter|with)(?:\s|$)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,6 +175,23 @@ def _jwt_call_has_weak_verification(node: ast.Call) -> str | None:
     return None
 
 
+def _fold_constant_str(node: ast.AST) -> str | None:
+    """Iteratively evaluate a string literal or concatenated constant string expression."""
+    parts: list[str] = []
+    stack: list[ast.AST] = [node]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, ast.Constant) and isinstance(current.value, str):
+            parts.append(current.value)
+        elif isinstance(current, ast.BinOp) and isinstance(current.op, ast.Add):
+            # Push right first so left is popped first
+            stack.append(current.right)
+            stack.append(current.left)
+        else:
+            return None
+    return "".join(parts) if parts else None
+
+
 def _extract_source_secret_tokens(
     value_node: ast.AST,
     decoded_secret: str,
@@ -187,22 +204,26 @@ def _extract_source_secret_tokens(
     col = value_node.col_offset
     end_col = getattr(value_node, "end_col_offset", None)
 
-    if end_ln == ln and end_col is not None and 1 <= ln <= len(lines):
-        raw_segment = lines[ln - 1][col:end_col]
-        if raw_segment:
+    if 1 <= ln <= len(lines):
+        if end_ln == ln and end_col is not None:
+            raw_segments = [lines[ln - 1][col:end_col]]
+        else:
+            raw_segments = [lines[ln - 1][col:]]
+            for mid_ln in range(ln + 1, min(end_ln, len(lines)) + 1):
+                raw_segments.append(lines[mid_ln - 1])
+
+        for raw_segment in raw_segments:
+            if not raw_segment:
+                continue
             tokens.append(raw_segment)
-            for match in re.finditer(r"""(["'])(.*?)(?<!\\)\1""", raw_segment):
+            for match in re.finditer(r'("""|\'\'\'|"|\')(.*?)(?<!\\)\1', raw_segment):
                 inner = match.group(2)
                 if inner:
                     tokens.append(inner)
             if (
                 len(raw_segment) >= 2
                 and raw_segment[0] == raw_segment[-1]
-                and raw_segment[0]
-                in {
-                    '"',
-                    "'",
-                }
+                and raw_segment[0] in {'"', "'"}
             ):
                 inner_whole = raw_segment[1:-1]
                 if inner_whole:
@@ -216,8 +237,8 @@ def _extract_framework_secret_assignment(
     lines: list[str],
 ) -> tuple[str, str, list[str]] | None:
     """Return (key_name, decoded_secret, redaction_tokens) if stmt hardcodes a framework key."""
-    if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Constant):
-        secret_str = _const_str(stmt.value)
+    if isinstance(stmt, ast.Assign):
+        secret_str = _fold_constant_str(stmt.value)
         if secret_str is None or is_placeholder_value(secret_str):
             return None
         for target in stmt.targets:
@@ -236,7 +257,7 @@ def _extract_framework_secret_assignment(
         return None
 
     if isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
-        secret_str = _const_str(stmt.value)
+        secret_str = _fold_constant_str(stmt.value)
         if (
             isinstance(stmt.target, ast.Name)
             and stmt.target.id in _FRAMEWORK_SECRET_KEYS
@@ -457,7 +478,7 @@ def _walk_statements(
     add_draft: Callable[[_FindingDraft], None],
     record_line_secrets: Callable[[int, list[str]], None],
 ) -> None:
-    """Traverse statements in source order with lexically scoped import & SQL bindings."""
+    """Traverse statements in source order with lexically scoped import & path-merged SQL state."""
     for stmt in stmts:
         # 1. Lexical import updates
         if isinstance(stmt, ast.Import):
@@ -474,9 +495,22 @@ def _walk_statements(
                 aliases[local_name] = f"{stmt.module}.{alias.name}"
             continue
 
-        # 2. Nested function definitions: evaluate decorators & defaults in outer scope, then body
+        # 2. Nested function definitions: decorators, defaults & annotations run in outer scope
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            for expr in stmt.decorator_list:
+            arg_nodes = (
+                *stmt.args.posonlyargs,
+                *stmt.args.args,
+                *([stmt.args.vararg] if stmt.args.vararg else []),
+                *stmt.args.kwonlyargs,
+                *([stmt.args.kwarg] if stmt.args.kwarg else []),
+            )
+            outer_exprs: list[ast.AST] = [
+                *stmt.decorator_list,
+                *(d for d in (*stmt.args.defaults, *stmt.args.kw_defaults) if d is not None),
+                *(a.annotation for a in arg_nodes if a.annotation is not None),
+                *([stmt.returns] if stmt.returns is not None else []),
+            ]
+            for expr in outer_exprs:
                 _inspect_calls_in_expr(
                     expr_root=expr,
                     aliases=aliases,
@@ -484,15 +518,6 @@ def _walk_statements(
                     rel_path=rel_path,
                     add_draft=add_draft,
                 )
-            for default_expr in (*stmt.args.defaults, *stmt.args.kw_defaults):
-                if default_expr is not None:
-                    _inspect_calls_in_expr(
-                        expr_root=default_expr,
-                        aliases=aliases,
-                        dynamic_sql_vars=dynamic_sql_vars,
-                        rel_path=rel_path,
-                        add_draft=add_draft,
-                    )
             _walk_statements(
                 stmt.body,
                 aliases=aliases.copy(),
@@ -504,9 +529,14 @@ def _walk_statements(
             )
             continue
 
-        # 3. Class definitions: decorators/bases in outer scope, body in lexical copy
+        # 3. Class definitions: decorators, bases & metaclass keywords run in outer scope
         if isinstance(stmt, ast.ClassDef):
-            for expr in (*stmt.decorator_list, *stmt.bases):
+            class_exprs: list[ast.AST] = [
+                *stmt.decorator_list,
+                *stmt.bases,
+                *(kw.value for kw in stmt.keywords),
+            ]
+            for expr in class_exprs:
                 _inspect_calls_in_expr(
                     expr_root=expr,
                     aliases=aliases,
@@ -525,7 +555,7 @@ def _walk_statements(
             )
             continue
 
-        # 4. Inspect hardcoded framework secrets + expression calls on this statement
+        # 4. Inspect hardcoded framework secrets + non-block expressions on this statement
         secret_hit = _extract_framework_secret_assignment(stmt, lines)
         if secret_hit is not None:
             key_name, _, tokens = secret_hit
@@ -584,7 +614,157 @@ def _walk_statements(
         ):
             _update_sql_binding(stmt.target.id, stmt.value, dynamic_sql_vars)
 
-        # 6. Recurse into control-flow sub-blocks (If, For, AsyncFor, While, With, Try, Match)
+        # 6. Path-sensitive control-flow traversal merging SQL bindings across branches
+        if isinstance(stmt, ast.If):
+            then_vars = dynamic_sql_vars.copy()
+            _walk_statements(
+                stmt.body,
+                aliases=aliases,
+                dynamic_sql_vars=then_vars,
+                rel_path=rel_path,
+                lines=lines,
+                add_draft=add_draft,
+                record_line_secrets=record_line_secrets,
+            )
+            else_vars = dynamic_sql_vars.copy()
+            if stmt.orelse:
+                _walk_statements(
+                    stmt.orelse,
+                    aliases=aliases,
+                    dynamic_sql_vars=else_vars,
+                    rel_path=rel_path,
+                    lines=lines,
+                    add_draft=add_draft,
+                    record_line_secrets=record_line_secrets,
+                )
+            dynamic_sql_vars.clear()
+            dynamic_sql_vars.update(then_vars | else_vars)
+            continue
+
+        if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+            loop_vars = dynamic_sql_vars.copy()
+            _walk_statements(
+                stmt.body,
+                aliases=aliases,
+                dynamic_sql_vars=loop_vars,
+                rel_path=rel_path,
+                lines=lines,
+                add_draft=add_draft,
+                record_line_secrets=record_line_secrets,
+            )
+            merged_loop = dynamic_sql_vars | loop_vars
+            else_vars = merged_loop.copy()
+            if stmt.orelse:
+                _walk_statements(
+                    stmt.orelse,
+                    aliases=aliases,
+                    dynamic_sql_vars=else_vars,
+                    rel_path=rel_path,
+                    lines=lines,
+                    add_draft=add_draft,
+                    record_line_secrets=record_line_secrets,
+                )
+            dynamic_sql_vars.clear()
+            dynamic_sql_vars.update(merged_loop | else_vars)
+            continue
+
+        if hasattr(ast, "Try") and (
+            isinstance(stmt, ast.Try) or (hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar))
+        ):
+            pre_try_vars = dynamic_sql_vars.copy()
+            try_vars = pre_try_vars.copy()
+            _walk_statements(
+                stmt.body,
+                aliases=aliases,
+                dynamic_sql_vars=try_vars,
+                rel_path=rel_path,
+                lines=lines,
+                add_draft=add_draft,
+                record_line_secrets=record_line_secrets,
+            )
+            else_vars = try_vars.copy()
+            if stmt.orelse:
+                _walk_statements(
+                    stmt.orelse,
+                    aliases=aliases,
+                    dynamic_sql_vars=else_vars,
+                    rel_path=rel_path,
+                    lines=lines,
+                    add_draft=add_draft,
+                    record_line_secrets=record_line_secrets,
+                )
+
+            handler_union: set[str] = set()
+            handler_entry_vars = pre_try_vars | try_vars
+            for handler in stmt.handlers:
+                if handler.type is not None:
+                    _inspect_calls_in_expr(
+                        expr_root=handler.type,
+                        aliases=aliases,
+                        dynamic_sql_vars=handler_entry_vars,
+                        rel_path=rel_path,
+                        add_draft=add_draft,
+                    )
+                h_vars = handler_entry_vars.copy()
+                _walk_statements(
+                    handler.body,
+                    aliases=aliases,
+                    dynamic_sql_vars=h_vars,
+                    rel_path=rel_path,
+                    lines=lines,
+                    add_draft=add_draft,
+                    record_line_secrets=record_line_secrets,
+                )
+                handler_union.update(h_vars)
+
+            merged_try = else_vars | handler_union
+            dynamic_sql_vars.clear()
+            dynamic_sql_vars.update(merged_try)
+            if stmt.finalbody:
+                _walk_statements(
+                    stmt.finalbody,
+                    aliases=aliases,
+                    dynamic_sql_vars=dynamic_sql_vars,
+                    rel_path=rel_path,
+                    lines=lines,
+                    add_draft=add_draft,
+                    record_line_secrets=record_line_secrets,
+                )
+            continue
+
+        if hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+            has_unconditional_default = any(
+                getattr(case, "guard", None) is None
+                and isinstance(getattr(case, "pattern", None), ast.MatchAs)
+                and getattr(case.pattern, "name", None) is None
+                and getattr(case.pattern, "pattern", None) is None
+                for case in stmt.cases
+            )
+            case_union: set[str] = set() if has_unconditional_default else dynamic_sql_vars.copy()
+            for case in stmt.cases:
+                if case.guard is not None:
+                    _inspect_calls_in_expr(
+                        expr_root=case.guard,
+                        aliases=aliases,
+                        dynamic_sql_vars=dynamic_sql_vars,
+                        rel_path=rel_path,
+                        add_draft=add_draft,
+                    )
+                c_vars = dynamic_sql_vars.copy()
+                _walk_statements(
+                    case.body,
+                    aliases=aliases,
+                    dynamic_sql_vars=c_vars,
+                    rel_path=rel_path,
+                    lines=lines,
+                    add_draft=add_draft,
+                    record_line_secrets=record_line_secrets,
+                )
+                case_union.update(c_vars)
+            dynamic_sql_vars.clear()
+            dynamic_sql_vars.update(case_union)
+            continue
+
         for block_field in ("body", "orelse", "finalbody"):
             sub_stmts = getattr(stmt, block_field, None)
             if isinstance(sub_stmts, list) and sub_stmts:
@@ -597,36 +777,6 @@ def _walk_statements(
                     add_draft=add_draft,
                     record_line_secrets=record_line_secrets,
                 )
-
-        handlers = getattr(stmt, "handlers", None)
-        if isinstance(handlers, list):
-            for handler in handlers:
-                handler_body = getattr(handler, "body", None)
-                if isinstance(handler_body, list):
-                    _walk_statements(
-                        handler_body,
-                        aliases=aliases,
-                        dynamic_sql_vars=dynamic_sql_vars,
-                        rel_path=rel_path,
-                        lines=lines,
-                        add_draft=add_draft,
-                        record_line_secrets=record_line_secrets,
-                    )
-
-        cases = getattr(stmt, "cases", None)
-        if isinstance(cases, list):
-            for case in cases:
-                case_body = getattr(case, "body", None)
-                if isinstance(case_body, list):
-                    _walk_statements(
-                        case_body,
-                        aliases=aliases,
-                        dynamic_sql_vars=dynamic_sql_vars,
-                        rel_path=rel_path,
-                        lines=lines,
-                        add_draft=add_draft,
-                        record_line_secrets=record_line_secrets,
-                    )
 
 
 def scan_python_ast(files: list[ScannedFile]) -> list[FindingCreate]:
