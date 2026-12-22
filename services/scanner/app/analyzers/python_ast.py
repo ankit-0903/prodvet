@@ -1,8 +1,10 @@
 import ast
+import re
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import PurePosixPath
 
-from app.redaction import is_placeholder_value, sanitize_evidence_line
+from app.redaction import is_placeholder_value, redact_secret, sanitize_evidence_line
 from app.schemas import Category, FindingCreate, Severity
 from app.walker import ScannedFile
 
@@ -24,7 +26,18 @@ _SQL_EXECUTE_METHODS = {"execute", "executemany", "executescript", "raw"}
 _SAFE_YAML_LOADERS = {"SafeLoader", "CSafeLoader"}
 _FRAMEWORK_SECRET_KEYS = {"SECRET_KEY", "JWT_SECRET_KEY", "JWT_SECRET", "FLASK_SECRET_KEY"}
 _APP_CONFIG_SECRET_KEYS = {"SECRET_KEY", "JWT_SECRET_KEY"}
-_SQL_KEYWORDS = ("select ", "insert ", "update ", "delete ", "drop ", "alter ", "with ")
+_SQL_KEYWORD_RE = re.compile(r"(?:^|\b)(?:select|insert|update|delete|drop|alter|with)\s")
+
+
+@dataclass(frozen=True, slots=True)
+class _FindingDraft:
+    rule_id: str
+    category: Category
+    severity: Severity
+    title: str
+    description: str
+    line_number: int
+    remediation: str
 
 
 def _is_test_file(rel_path: str) -> bool:
@@ -36,21 +49,15 @@ def _is_test_file(rel_path: str) -> bool:
     return name_lower.startswith("test_") or name_lower.endswith("_test.py")
 
 
-def _build_import_aliases(tree: ast.Module) -> dict[str, str]:
-    """Map local imported names to qualified `module.symbol` names."""
-    aliases: dict[str, str] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                local_name = alias.asname or alias.name.split(".")[0]
-                aliases[local_name] = alias.name
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            for alias in node.names:
-                if alias.name == "*":
-                    continue
-                local_name = alias.asname or alias.name
-                aliases[local_name] = f"{node.module}.{alias.name}"
-    return aliases
+def _iter_expr_nodes(root: ast.AST) -> list[ast.AST]:
+    """Traverse an AST expression iteratively without risking Python call-stack overflow."""
+    nodes: list[ast.AST] = []
+    stack: list[ast.AST] = [root]
+    while stack:
+        current = stack.pop()
+        nodes.append(current)
+        stack.extend(ast.iter_child_nodes(current))
+    return nodes
 
 
 def _resolve_qualified_call(func: ast.AST, aliases: dict[str, str]) -> str:
@@ -79,19 +86,31 @@ def _const_str(node: ast.AST) -> str | None:
     return None
 
 
+def _contains_dynamic_part(node: ast.AST) -> bool:
+    """Iteratively check whether an additive string expression includes non-constant parts."""
+    stack: list[ast.AST] = [node]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, ast.BinOp) and isinstance(current.op, ast.Add):
+            stack.append(current.left)
+            stack.append(current.right)
+        elif isinstance(current, ast.Constant) and isinstance(current.value, str):
+            continue
+        else:
+            return True
+    return False
+
+
 def _has_dynamic_sql_expression(node: ast.AST, dynamic_vars: set[str]) -> bool:
     """Return True if node builds a SQL query dynamically via interpolation or concatenation."""
     if isinstance(node, ast.Name):
         return node.id in dynamic_vars
 
     if isinstance(node, ast.JoinedStr):
-        # Flag f-strings containing at least one runtime expression, or SQL-looking f-strings
-        has_expr = any(isinstance(v, ast.FormattedValue) for v in node.values)
-        return has_expr
+        return any(isinstance(v, ast.FormattedValue) for v in node.values)
 
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
-        left_str = _const_str(node.left)
-        return left_str is not None or isinstance(node.left, ast.JoinedStr)
+        return _const_str(node.left) is not None or isinstance(node.left, ast.JoinedStr)
 
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
         return _contains_dynamic_part(node)
@@ -106,24 +125,15 @@ def _has_dynamic_sql_expression(node: ast.AST, dynamic_vars: set[str]) -> bool:
     return False
 
 
-def _contains_dynamic_part(node: ast.AST) -> bool:
-    """Check whether an additive string expression mixes literals and non-constant expressions."""
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        return _contains_dynamic_part(node.left) or _contains_dynamic_part(node.right)
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return False
-    return True
-
-
 def _looks_like_sql_string(node: ast.AST) -> bool:
-    """Check whether node textually starts with or contains common SQL query verbs."""
+    """Check whether node contains SQL statement keywords regardless of whitespace/newlines."""
     pieces: list[str] = []
-    for sub in ast.walk(node):
+    for sub in _iter_expr_nodes(node):
         s = _const_str(sub)
         if s:
             pieces.append(s.lower())
-    joined = " ".join(pieces)
-    return any(kw in joined for kw in _SQL_KEYWORDS)
+    collapsed = " ".join(" ".join(pieces).split())
+    return bool(_SQL_KEYWORD_RE.search(collapsed))
 
 
 def _is_safe_yaml_loader_node(node: ast.AST, aliases: dict[str, str]) -> bool:
@@ -165,353 +175,464 @@ def _jwt_call_has_weak_verification(node: ast.Call) -> str | None:
     return None
 
 
-def _collect_dynamic_sql_vars(scope_nodes: list[ast.stmt]) -> set[str]:
-    """Collect variable names assigned dynamic SQL-like strings inside a single scope."""
-    dynamic_vars: set[str] = set()
-    for stmt in scope_nodes:
-        for sub in ast.walk(stmt):
+def _extract_source_secret_tokens(
+    value_node: ast.AST,
+    decoded_secret: str,
+    lines: list[str],
+) -> tuple[str, list[str]]:
+    """Extract both decoded secret and exact raw source tokens for complete line redaction."""
+    tokens: list[str] = [decoded_secret]
+    ln = value_node.lineno
+    end_ln = getattr(value_node, "end_lineno", ln) or ln
+    col = value_node.col_offset
+    end_col = getattr(value_node, "end_col_offset", None)
+
+    if end_ln == ln and end_col is not None and 1 <= ln <= len(lines):
+        raw_segment = lines[ln - 1][col:end_col]
+        if raw_segment:
+            tokens.append(raw_segment)
+            for match in re.finditer(r"""(["'])(.*?)(?<!\\)\1""", raw_segment):
+                inner = match.group(2)
+                if inner:
+                    tokens.append(inner)
             if (
-                isinstance(sub, ast.Assign)
-                and len(sub.targets) == 1
-                and isinstance(sub.targets[0], ast.Name)
+                len(raw_segment) >= 2
+                and raw_segment[0] == raw_segment[-1]
+                and raw_segment[0]
+                in {
+                    '"',
+                    "'",
+                }
             ):
-                if _looks_like_sql_string(sub.value) and _has_dynamic_sql_expression(
-                    sub.value, dynamic_vars
-                ):
-                    dynamic_vars.add(sub.targets[0].id)
-            elif (
-                isinstance(sub, ast.AnnAssign)
-                and isinstance(sub.target, ast.Name)
-                and sub.value is not None
-            ):
-                if _looks_like_sql_string(sub.value) and _has_dynamic_sql_expression(
-                    sub.value, dynamic_vars
-                ):
-                    dynamic_vars.add(sub.target.id)
-    return dynamic_vars
+                inner_whole = raw_segment[1:-1]
+                if inner_whole:
+                    tokens.append(inner_whole)
+
+    return redact_secret(decoded_secret), [tok for tok in tokens if tok]
 
 
-def _iter_scope_blocks(tree: ast.Module) -> list[list[ast.AST]]:
-    """Group AST nodes by enclosing function/class scope so local SQL var names stay scoped."""
-    scopes: list[list[ast.AST]] = []
+def _extract_framework_secret_assignment(
+    stmt: ast.stmt,
+    lines: list[str],
+) -> tuple[str, str, list[str]] | None:
+    """Return (key_name, decoded_secret, redaction_tokens) if stmt hardcodes a framework key."""
+    if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Constant):
+        secret_str = _const_str(stmt.value)
+        if secret_str is None or is_placeholder_value(secret_str):
+            return None
+        for target in stmt.targets:
+            matched_key: str | None = None
+            if isinstance(target, ast.Name) and target.id in _FRAMEWORK_SECRET_KEYS:
+                matched_key = target.id
+            elif isinstance(target, ast.Attribute) and target.attr == "secret_key":
+                matched_key = "secret_key"
+            elif isinstance(target, ast.Subscript) and isinstance(target.slice, ast.Constant):
+                key_s = _const_str(target.slice)
+                if key_s in _APP_CONFIG_SECRET_KEYS:
+                    matched_key = key_s
+            if matched_key:
+                _, tokens = _extract_source_secret_tokens(stmt.value, secret_str, lines)
+                return matched_key, secret_str, tokens
+        return None
 
-    def _collect_block(stmts: list[ast.stmt]) -> None:
-        own_nodes: list[ast.AST] = []
-        stack: list[ast.AST] = list(stmts)
-        while stack:
-            item = stack.pop()
-            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                _collect_block(item.body)
-                continue
-            own_nodes.append(item)
-            for child in ast.iter_child_nodes(item):
-                stack.append(child)
-        if own_nodes:
-            scopes.append(own_nodes)
+    if isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+        secret_str = _const_str(stmt.value)
+        if (
+            isinstance(stmt.target, ast.Name)
+            and stmt.target.id in _FRAMEWORK_SECRET_KEYS
+            and secret_str is not None
+            and not is_placeholder_value(secret_str)
+        ):
+            _, tokens = _extract_source_secret_tokens(stmt.value, secret_str, lines)
+            return stmt.target.id, secret_str, tokens
 
-    _collect_block(tree.body)
-    return scopes
+    return None
 
 
-def _audit_ast_node(
+def _inspect_calls_in_expr(
     *,
-    node: ast.AST,
+    expr_root: ast.AST,
+    aliases: dict[str, str],
+    dynamic_sql_vars: set[str],
+    rel_path: str,
+    add_draft: Callable[[_FindingDraft], None],
+) -> None:
+    """Inspect all Call nodes inside a single expression without entering nested functions."""
+    stack: list[ast.AST] = [expr_root]
+    while stack:
+        node = stack.pop()
+        # Do not descend into child statements if an expression somehow contains one
+        stack.extend(ast.iter_child_nodes(node))
+
+        if not isinstance(node, ast.Call):
+            continue
+
+        ln = node.lineno
+        qualified = _resolve_qualified_call(node.func, aliases)
+        leaf_name = qualified.split(".")[-1] if qualified else ""
+
+        # eval(...) / exec(...)
+        if qualified in {"eval", "exec"}:
+            add_draft(
+                _FindingDraft(
+                    rule_id="PY_DYNAMIC_EVAL_EXEC",
+                    category="architecture",
+                    severity="critical",
+                    title=f"Dynamic Python code execution via {qualified}()",
+                    description=(
+                        f"Calling {qualified}() executes arbitrary strings as Python code, risking "
+                        "remote code execution if untrusted data reaches it."
+                    ),
+                    line_number=ln,
+                    remediation=(
+                        "Replace eval/exec with ast.literal_eval for structured literals or "
+                        "explicit dispatch tables."
+                    ),
+                )
+            )
+            continue
+
+        # os.system / os.popen / subprocess(..., shell=True)
+        if qualified in {f"os.{name}" for name in _OS_SHELL_CALLS}:
+            add_draft(
+                _FindingDraft(
+                    rule_id="PY_COMMAND_INJECTION",
+                    category="architecture",
+                    severity="critical",
+                    title=f"OS shell invocation via {qualified}()",
+                    description=(
+                        f"{qualified}() executes a string in a subshell, enabling shell command "
+                        "injection when inputs are interpolated."
+                    ),
+                    line_number=ln,
+                    remediation="Use subprocess.run([...], shell=False) with an argument list.",
+                )
+            )
+            continue
+
+        if any(qualified == f"subprocess.{fn}" for fn in _SUBPROCESS_CALLS):
+            kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+            if leaf_name in {"getoutput", "getstatusoutput"} or (
+                "shell" in kw_map and _const_bool(kw_map["shell"]) is True
+            ):
+                add_draft(
+                    _FindingDraft(
+                        rule_id="PY_COMMAND_INJECTION",
+                        category="architecture",
+                        severity="critical",
+                        title=f"Subprocess command executed with shell=True ({qualified})",
+                        description=(
+                            f"{qualified}() executes commands via the system shell, exposing "
+                            "command injection risks."
+                        ),
+                        line_number=ln,
+                        remediation=("Pass commands as a list of arguments and set shell=False."),
+                    )
+                )
+                continue
+
+        # Unsafe deserialization
+        mod_prefix = qualified.split(".")[0] if "." in qualified else ""
+        if mod_prefix in _PICKLE_MODULES and leaf_name in _PICKLE_LOAD_CALLS:
+            add_draft(
+                _FindingDraft(
+                    rule_id="PY_UNSAFE_DESERIALIZATION",
+                    category="architecture",
+                    severity="critical",
+                    title=f"Unsafe binary deserialization via {qualified}()",
+                    description=(
+                        f"{qualified}() can deserialize arbitrary Python objects from "
+                        "untrusted payloads."
+                    ),
+                    line_number=ln,
+                    remediation="Use JSON or Pydantic validation instead of pickle/marshal.",
+                )
+            )
+            continue
+
+        if qualified in {"yaml.unsafe_load", "yaml.load"}:
+            if qualified == "yaml.unsafe_load":
+                is_safe_yaml = False
+            else:
+                kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+                loader_node = kw_map.get("Loader") or (
+                    node.args[1] if len(node.args) >= 2 else None
+                )
+                is_safe_yaml = loader_node is not None and _is_safe_yaml_loader_node(
+                    loader_node, aliases
+                )
+            if not is_safe_yaml:
+                add_draft(
+                    _FindingDraft(
+                        rule_id="PY_UNSAFE_DESERIALIZATION",
+                        category="architecture",
+                        severity="high",
+                        title="Unsafe YAML deserialization without SafeLoader",
+                        description=(
+                            "yaml.load() without SafeLoader or CSafeLoader can construct arbitrary "
+                            "Python objects from untrusted YAML documents."
+                        ),
+                        line_number=ln,
+                        remediation="Replace yaml.load(...) with yaml.safe_load(...) cleanly.",
+                    )
+                )
+                continue
+
+        # Weak JWT signature verification
+        if qualified == "jwt.decode" or (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "decode"
+            and "jwt" in qualified.lower()
+        ):
+            jwt_reason = _jwt_call_has_weak_verification(node)
+            if jwt_reason:
+                add_draft(
+                    _FindingDraft(
+                        rule_id="PY_WEAK_JWT_VERIFICATION",
+                        category="auth",
+                        severity="critical",
+                        title="Weak or disabled JWT signature verification",
+                        description=f"{jwt_reason} in {rel_path}.",
+                        line_number=ln,
+                        remediation=(
+                            "Require cryptographic signature verification and restrict algorithms "
+                            "to expected values such as ['HS256'] or ['RS256']."
+                        ),
+                    )
+                )
+                continue
+
+        # SQL injection in execute / executemany / raw / sqlalchemy.text
+        is_db_exec = (
+            isinstance(node.func, ast.Attribute) and node.func.attr in _SQL_EXECUTE_METHODS
+        ) or qualified in {"sqlalchemy.text", "sqlalchemy.sql.text"}
+        if is_db_exec and node.args:
+            sql_arg = node.args[0]
+            if _has_dynamic_sql_expression(sql_arg, dynamic_sql_vars) and (
+                isinstance(sql_arg, ast.Name) or _looks_like_sql_string(sql_arg)
+            ):
+                add_draft(
+                    _FindingDraft(
+                        rule_id="PY_SQL_INJECTION",
+                        category="database",
+                        severity="critical",
+                        title="Dynamic string interpolation in SQL query execution",
+                        description=(
+                            "SQL statement uses f-strings, %-formatting, .format(), "
+                            "or string concatenation instead of bind parameters."
+                        ),
+                        line_number=ln,
+                        remediation=(
+                            "Use parameterized queries (bind placeholders) instead of formatting "
+                            "user values into SQL strings."
+                        ),
+                    )
+                )
+
+
+def _update_sql_binding(target_name: str, value_node: ast.AST, dynamic_sql_vars: set[str]) -> None:
+    """Update dynamic SQL tracking for target_name in execution order, clearing safe rebinds."""
+    if isinstance(value_node, ast.Name):
+        if value_node.id in dynamic_sql_vars:
+            dynamic_sql_vars.add(target_name)
+        else:
+            dynamic_sql_vars.discard(target_name)
+        return
+
+    if _looks_like_sql_string(value_node) and _has_dynamic_sql_expression(
+        value_node, dynamic_sql_vars
+    ):
+        dynamic_sql_vars.add(target_name)
+    else:
+        dynamic_sql_vars.discard(target_name)
+
+
+def _walk_statements(
+    stmts: list[ast.stmt],
+    *,
     aliases: dict[str, str],
     dynamic_sql_vars: set[str],
     rel_path: str,
     lines: list[str],
-    add_finding: Callable[..., None],
+    add_draft: Callable[[_FindingDraft], None],
+    record_line_secrets: Callable[[int, list[str]], None],
 ) -> None:
-    """Inspect a single Python AST statement/expression node for security anti-patterns."""
-    # 1. Hardcoded Flask/Django SECRET_KEY and JWT_SECRET_KEY literals
-    if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
-        secret_str = _const_str(node.value)
-        if secret_str is not None and not is_placeholder_value(secret_str):
-            for target in node.targets:
-                matched_key: str | None = None
-                if isinstance(target, ast.Name) and target.id in _FRAMEWORK_SECRET_KEYS:
-                    matched_key = target.id
-                elif isinstance(target, ast.Attribute) and target.attr == "secret_key":
-                    matched_key = "secret_key"
-                elif isinstance(target, ast.Subscript) and isinstance(target.slice, ast.Constant):
-                    key_s = _const_str(target.slice)
-                    if key_s in _APP_CONFIG_SECRET_KEYS:
-                        matched_key = key_s
+    """Traverse statements in source order with lexically scoped import & SQL bindings."""
+    for stmt in stmts:
+        # 1. Lexical import updates
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                local_name = alias.asname or alias.name.split(".")[0]
+                aliases[local_name] = alias.name
+            continue
 
-                if matched_key:
-                    ln = node.lineno
-                    line_txt = lines[ln - 1] if ln <= len(lines) else ""
-                    add_finding(
-                        rule_id="PY_HARDCODED_FRAMEWORK_SECRET",
-                        category="auth",
-                        severity="high",
-                        title=f"Hardcoded Python cryptographic secret '{matched_key}'",
-                        description=(
-                            f"{matched_key} in {rel_path} is assigned a hardcoded string "
-                            "literal instead of loading from runtime environment config."
-                        ),
-                        file_path=rel_path,
-                        line_number=ln,
-                        line_text=line_txt,
-                        extra_secrets=[secret_str],
-                        remediation=(
-                            "Load session/JWT signing keys via os.environ at runtime and "
-                            "rotate any committed key material."
-                        ),
+        if isinstance(stmt, ast.ImportFrom) and stmt.module:
+            for alias in stmt.names:
+                if alias.name == "*":
+                    continue
+                local_name = alias.asname or alias.name
+                aliases[local_name] = f"{stmt.module}.{alias.name}"
+            continue
+
+        # 2. Nested function definitions: evaluate decorators & defaults in outer scope, then body
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for expr in stmt.decorator_list:
+                _inspect_calls_in_expr(
+                    expr_root=expr,
+                    aliases=aliases,
+                    dynamic_sql_vars=dynamic_sql_vars,
+                    rel_path=rel_path,
+                    add_draft=add_draft,
+                )
+            for default_expr in (*stmt.args.defaults, *stmt.args.kw_defaults):
+                if default_expr is not None:
+                    _inspect_calls_in_expr(
+                        expr_root=default_expr,
+                        aliases=aliases,
+                        dynamic_sql_vars=dynamic_sql_vars,
+                        rel_path=rel_path,
+                        add_draft=add_draft,
                     )
-        return
-
-    if isinstance(node, ast.AnnAssign) and node.value is not None:
-        secret_str = _const_str(node.value)
-        if (
-            isinstance(node.target, ast.Name)
-            and node.target.id in _FRAMEWORK_SECRET_KEYS
-            and secret_str is not None
-            and not is_placeholder_value(secret_str)
-        ):
-            ln = node.lineno
-            line_txt = lines[ln - 1] if ln <= len(lines) else ""
-            add_finding(
-                rule_id="PY_HARDCODED_FRAMEWORK_SECRET",
-                category="auth",
-                severity="high",
-                title=f"Hardcoded Python cryptographic secret '{node.target.id}'",
-                description=(
-                    f"{node.target.id} in {rel_path} is assigned a hardcoded string literal."
-                ),
-                file_path=rel_path,
-                line_number=ln,
-                line_text=line_txt,
-                extra_secrets=[secret_str],
-                remediation="Load signing keys from runtime environment variables.",
-            )
-        return
-
-    if not isinstance(node, ast.Call):
-        return
-
-    ln = node.lineno
-    line_txt = lines[ln - 1] if ln <= len(lines) else ""
-    qualified = _resolve_qualified_call(node.func, aliases)
-    leaf_name = qualified.split(".")[-1] if qualified else ""
-
-    # 2. eval(...) / exec(...)
-    if qualified in {"eval", "exec"}:
-        add_finding(
-            rule_id="PY_DYNAMIC_EVAL_EXEC",
-            category="architecture",
-            severity="critical",
-            title=f"Dynamic Python code execution via {qualified}()",
-            description=(
-                f"Calling {qualified}() executes arbitrary strings as Python code, risking "
-                "remote code execution if untrusted data reaches it."
-            ),
-            file_path=rel_path,
-            line_number=ln,
-            line_text=line_txt,
-            remediation=(
-                "Replace eval/exec with ast.literal_eval for structured literals or explicit "
-                "dispatch tables."
-            ),
-        )
-        return
-
-    # 3. Command injection via os.system / os.popen / subprocess(..., shell=True)
-    if qualified in {f"os.{name}" for name in _OS_SHELL_CALLS}:
-        add_finding(
-            rule_id="PY_COMMAND_INJECTION",
-            category="architecture",
-            severity="critical",
-            title=f"OS shell invocation via {qualified}()",
-            description=(
-                f"{qualified}() executes a string in a subshell, enabling shell command "
-                "injection when inputs are interpolated."
-            ),
-            file_path=rel_path,
-            line_number=ln,
-            line_text=line_txt,
-            remediation="Use subprocess.run([...], shell=False) with an argument list.",
-        )
-        return
-
-    if any(qualified == f"subprocess.{fn}" for fn in _SUBPROCESS_CALLS):
-        kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
-        if leaf_name in {"getoutput", "getstatusoutput"} or (
-            "shell" in kw_map and _const_bool(kw_map["shell"]) is True
-        ):
-            add_finding(
-                rule_id="PY_COMMAND_INJECTION",
-                category="architecture",
-                severity="critical",
-                title=f"Subprocess command executed with shell=True ({qualified})",
-                description=(
-                    f"{qualified}() executes commands via the system shell, exposing command "
-                    "injection risks."
-                ),
-                file_path=rel_path,
-                line_number=ln,
-                line_text=line_txt,
-                remediation=(
-                    "Pass commands as a list of arguments and set shell=False (the default)."
-                ),
-            )
-            return
-
-    # 4. Unsafe deserialization (pickle / marshal / yaml.load without SafeLoader)
-    mod_prefix = qualified.split(".")[0] if "." in qualified else ""
-    if mod_prefix in _PICKLE_MODULES and leaf_name in _PICKLE_LOAD_CALLS:
-        add_finding(
-            rule_id="PY_UNSAFE_DESERIALIZATION",
-            category="architecture",
-            severity="critical",
-            title=f"Unsafe binary deserialization via {qualified}()",
-            description=(
-                f"{qualified}() can execute arbitrary Python objects during deserialization "
-                "of untrusted payloads."
-            ),
-            file_path=rel_path,
-            line_number=ln,
-            line_text=line_txt,
-            remediation="Use JSON or Pydantic validation instead of pickle/marshal.",
-        )
-        return
-
-    if qualified in {"yaml.unsafe_load", "yaml.load"}:
-        if qualified == "yaml.unsafe_load":
-            is_safe_yaml = False
-        else:
-            kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
-            loader_node = kw_map.get("Loader") or (node.args[1] if len(node.args) >= 2 else None)
-            is_safe_yaml = loader_node is not None and _is_safe_yaml_loader_node(
-                loader_node, aliases
-            )
-        if not is_safe_yaml:
-            add_finding(
-                rule_id="PY_UNSAFE_DESERIALIZATION",
-                category="architecture",
-                severity="high",
-                title="Unsafe YAML deserialization without SafeLoader",
-                description=(
-                    "yaml.load() without SafeLoader or CSafeLoader can construct arbitrary "
-                    "Python objects from untrusted YAML documents."
-                ),
-                file_path=rel_path,
-                line_number=ln,
-                line_text=line_txt,
-                remediation="Replace yaml.load(...) with yaml.safe_load(...) cleanly.",
-            )
-            return
-
-    # 5. Weak JWT signature verification
-    if qualified == "jwt.decode" or (
-        isinstance(node.func, ast.Attribute)
-        and node.func.attr == "decode"
-        and "jwt" in qualified.lower()
-    ):
-        jwt_reason = _jwt_call_has_weak_verification(node)
-        if jwt_reason:
-            add_finding(
-                rule_id="PY_WEAK_JWT_VERIFICATION",
-                category="auth",
-                severity="critical",
-                title="Weak or disabled JWT signature verification",
-                description=f"{jwt_reason} in {rel_path}.",
-                file_path=rel_path,
-                line_number=ln,
-                line_text=line_txt,
-                remediation=(
-                    "Require cryptographic signature verification and restrict algorithms to "
-                    "explicitly expected values such as ['HS256'] or ['RS256']."
-                ),
-            )
-            return
-
-    # 6. SQL injection in execute / executemany / raw / sqlalchemy.text
-    is_db_exec = (
-        isinstance(node.func, ast.Attribute) and node.func.attr in _SQL_EXECUTE_METHODS
-    ) or qualified in {"sqlalchemy.text", "sqlalchemy.sql.text"}
-    if is_db_exec and node.args:
-        sql_arg = node.args[0]
-        if _has_dynamic_sql_expression(sql_arg, dynamic_sql_vars) and (
-            isinstance(sql_arg, ast.Name) or _looks_like_sql_string(sql_arg)
-        ):
-            add_finding(
-                rule_id="PY_SQL_INJECTION",
-                category="database",
-                severity="critical",
-                title="Dynamic string interpolation in SQL query execution",
-                description=(
-                    "SQL statement is constructed using f-strings, %-formatting, .format(), "
-                    "or string concatenation instead of bind parameters."
-                ),
-                file_path=rel_path,
-                line_number=ln,
-                line_text=line_txt,
-                remediation=(
-                    "Use parameterized queries (bind placeholders) instead of formatting user "
-                    "values into SQL strings."
-                ),
-            )
-
-
-def _audit_module(
-    *,
-    tree: ast.Module,
-    rel_path: str,
-    lines: list[str],
-    add_finding: Callable[..., None],
-) -> None:
-    aliases = _build_import_aliases(tree)
-
-    for scope_nodes in _iter_scope_blocks(tree):
-        scope_stmts = [n for n in scope_nodes if isinstance(n, ast.stmt)]
-        dynamic_sql_vars = _collect_dynamic_sql_vars(scope_stmts)
-        for node in scope_nodes:
-            _audit_ast_node(
-                node=node,
-                aliases=aliases,
-                dynamic_sql_vars=dynamic_sql_vars,
+            _walk_statements(
+                stmt.body,
+                aliases=aliases.copy(),
+                dynamic_sql_vars=dynamic_sql_vars.copy(),
                 rel_path=rel_path,
                 lines=lines,
-                add_finding=add_finding,
+                add_draft=add_draft,
+                record_line_secrets=record_line_secrets,
             )
+            continue
+
+        # 3. Class definitions: decorators/bases in outer scope, body in lexical copy
+        if isinstance(stmt, ast.ClassDef):
+            for expr in (*stmt.decorator_list, *stmt.bases):
+                _inspect_calls_in_expr(
+                    expr_root=expr,
+                    aliases=aliases,
+                    dynamic_sql_vars=dynamic_sql_vars,
+                    rel_path=rel_path,
+                    add_draft=add_draft,
+                )
+            _walk_statements(
+                stmt.body,
+                aliases=aliases.copy(),
+                dynamic_sql_vars=dynamic_sql_vars.copy(),
+                rel_path=rel_path,
+                lines=lines,
+                add_draft=add_draft,
+                record_line_secrets=record_line_secrets,
+            )
+            continue
+
+        # 4. Inspect hardcoded framework secrets + expression calls on this statement
+        secret_hit = _extract_framework_secret_assignment(stmt, lines)
+        if secret_hit is not None:
+            key_name, _, tokens = secret_hit
+            record_line_secrets(stmt.lineno, tokens)
+            add_draft(
+                _FindingDraft(
+                    rule_id="PY_HARDCODED_FRAMEWORK_SECRET",
+                    category="auth",
+                    severity="high",
+                    title=f"Hardcoded Python cryptographic secret '{key_name}'",
+                    description=(
+                        f"{key_name} in {rel_path} is assigned a hardcoded string literal "
+                        "instead of loading from runtime environment config."
+                    ),
+                    line_number=stmt.lineno,
+                    remediation=(
+                        "Load session/JWT signing keys via os.environ at runtime and "
+                        "rotate any committed key material."
+                    ),
+                )
+            )
+
+        for field_name, field_value in ast.iter_fields(stmt):
+            if field_name in {"body", "orelse", "finalbody", "handlers", "cases"}:
+                continue
+            if isinstance(field_value, ast.AST):
+                _inspect_calls_in_expr(
+                    expr_root=field_value,
+                    aliases=aliases,
+                    dynamic_sql_vars=dynamic_sql_vars,
+                    rel_path=rel_path,
+                    add_draft=add_draft,
+                )
+            elif isinstance(field_value, list):
+                for item in field_value:
+                    if isinstance(item, ast.AST):
+                        _inspect_calls_in_expr(
+                            expr_root=item,
+                            aliases=aliases,
+                            dynamic_sql_vars=dynamic_sql_vars,
+                            rel_path=rel_path,
+                            add_draft=add_draft,
+                        )
+
+        # 5. Update dynamic SQL variable tracking after inspecting calls on this statement
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+        ):
+            _update_sql_binding(stmt.targets[0].id, stmt.value, dynamic_sql_vars)
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.value is not None
+        ):
+            _update_sql_binding(stmt.target.id, stmt.value, dynamic_sql_vars)
+
+        # 6. Recurse into control-flow sub-blocks (If, For, AsyncFor, While, With, Try, Match)
+        for block_field in ("body", "orelse", "finalbody"):
+            sub_stmts = getattr(stmt, block_field, None)
+            if isinstance(sub_stmts, list) and sub_stmts:
+                _walk_statements(
+                    sub_stmts,
+                    aliases=aliases,
+                    dynamic_sql_vars=dynamic_sql_vars,
+                    rel_path=rel_path,
+                    lines=lines,
+                    add_draft=add_draft,
+                    record_line_secrets=record_line_secrets,
+                )
+
+        handlers = getattr(stmt, "handlers", None)
+        if isinstance(handlers, list):
+            for handler in handlers:
+                handler_body = getattr(handler, "body", None)
+                if isinstance(handler_body, list):
+                    _walk_statements(
+                        handler_body,
+                        aliases=aliases,
+                        dynamic_sql_vars=dynamic_sql_vars,
+                        rel_path=rel_path,
+                        lines=lines,
+                        add_draft=add_draft,
+                        record_line_secrets=record_line_secrets,
+                    )
+
+        cases = getattr(stmt, "cases", None)
+        if isinstance(cases, list):
+            for case in cases:
+                case_body = getattr(case, "body", None)
+                if isinstance(case_body, list):
+                    _walk_statements(
+                        case_body,
+                        aliases=aliases,
+                        dynamic_sql_vars=dynamic_sql_vars,
+                        rel_path=rel_path,
+                        lines=lines,
+                        add_draft=add_draft,
+                        record_line_secrets=record_line_secrets,
+                    )
 
 
 def scan_python_ast(files: list[ScannedFile]) -> list[FindingCreate]:
     """Parse Python source files via AST to detect RCE, SQLi, deserialization, and auth flaws."""
     findings: list[FindingCreate] = []
     seen_keys: set[tuple[str, str, int | None]] = set()
-
-    def _add(
-        *,
-        rule_id: str,
-        category: Category,
-        severity: Severity,
-        title: str,
-        description: str,
-        file_path: str,
-        line_number: int | None,
-        line_text: str,
-        remediation: str,
-        extra_secrets: list[str] | None = None,
-    ) -> None:
-        dedupe_key = (rule_id, file_path, line_number)
-        if dedupe_key in seen_keys:
-            return
-        seen_keys.add(dedupe_key)
-        findings.append(
-            FindingCreate(
-                rule_id=rule_id,
-                category=category,
-                severity=severity,
-                title=title[:200],
-                description=description,
-                file_path=file_path,
-                line_number=line_number,
-                evidence_redacted=sanitize_evidence_line(line_text, extra_secrets or ()),
-                remediation=remediation,
-            )
-        )
 
     for scanned_file in files:
         rel_path = scanned_file.rel_path
@@ -527,12 +648,54 @@ def scan_python_ast(files: list[ScannedFile]) -> list[FindingCreate]:
         except (OSError, SyntaxError, RecursionError, ValueError):
             continue
 
-        _audit_module(
-            tree=tree,
-            rel_path=rel_path,
-            lines=content.splitlines(),
-            add_finding=_add,
-        )
+        lines = content.splitlines()
+        file_drafts: list[_FindingDraft] = []
+        line_secrets: dict[int, list[str]] = {}
+
+        def _add_draft(draft: _FindingDraft, drafts: list[_FindingDraft] = file_drafts) -> None:
+            drafts.append(draft)
+
+        def _record_line_secrets(
+            line_no: int,
+            tokens: list[str],
+            secrets_map: dict[int, list[str]] = line_secrets,
+        ) -> None:
+            secrets_map.setdefault(line_no, []).extend(tokens)
+
+        try:
+            _walk_statements(
+                tree.body,
+                aliases={},
+                dynamic_sql_vars=set(),
+                rel_path=rel_path,
+                lines=lines,
+                add_draft=_add_draft,
+                record_line_secrets=_record_line_secrets,
+            )
+        except RecursionError:
+            continue
+
+        for draft in file_drafts:
+            dedupe_key = (draft.rule_id, rel_path, draft.line_number)
+            if dedupe_key in seen_keys:
+                continue
+            seen_keys.add(dedupe_key)
+
+            line_txt = lines[draft.line_number - 1] if 1 <= draft.line_number <= len(lines) else ""
+            evidence = sanitize_evidence_line(line_txt, line_secrets.get(draft.line_number, ()))
+            findings.append(
+                FindingCreate(
+                    rule_id=draft.rule_id,
+                    category=draft.category,
+                    severity=draft.severity,
+                    title=draft.title[:200],
+                    description=draft.description,
+                    file_path=rel_path,
+                    line_number=draft.line_number,
+                    evidence_redacted=evidence,
+                    remediation=draft.remediation,
+                )
+            )
 
     findings.sort(key=lambda item: (item.file_path, item.line_number or 0, item.rule_id))
     return findings
