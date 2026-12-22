@@ -10,6 +10,51 @@ export interface QueryExecutor {
   ): Promise<QueryResult<T>>;
 }
 
+export interface TransactionClient extends QueryExecutor {
+  release(): void;
+}
+
+export interface TransactionalExecutor extends QueryExecutor {
+  connect(): Promise<TransactionClient>;
+}
+
+function isTransactionalExecutor(db: QueryExecutor): db is TransactionalExecutor {
+  return (
+    "connect" in db &&
+    typeof (db as Partial<TransactionalExecutor>).connect === "function"
+  );
+}
+
+/**
+ * Run a callback inside a PostgreSQL transaction when a Pool-compatible
+ * executor is provided, or directly against a simple QueryExecutor in tests.
+ */
+export async function withTransaction<T>(
+  db: QueryExecutor,
+  fn: (tx: QueryExecutor) => Promise<T>,
+): Promise<T> {
+  if (!isTransactionalExecutor(db)) {
+    return fn(db);
+  }
+
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    const result = await fn(client);
+    await client.query("COMMIT");
+    return result;
+  } catch (err) {
+    try {
+      await client.query("ROLLBACK");
+    } catch {
+      // Preserve the original failure when rollback also errors.
+    }
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 /**
  * Create a PostgreSQL connection pool for the API gateway.
  */
