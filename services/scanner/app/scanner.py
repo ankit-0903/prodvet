@@ -3,7 +3,13 @@ from pathlib import Path
 
 import httpx
 
-from app.analyzers import scan_config, scan_dependencies, scan_js_routes, scan_secrets
+from app.analyzers import (
+    scan_config,
+    scan_dependencies,
+    scan_js_routes,
+    scan_python_ast,
+    scan_secrets,
+)
 from app.fetcher import (
     DEFAULT_MAX_ARCHIVE_BYTES,
     DEFAULT_MAX_FILES,
@@ -67,6 +73,7 @@ def scan_directory(
         *scan_config(scanned_files),
         *scan_dependencies(scanned_files),
         *scan_js_routes(scanned_files),
+        *scan_python_ast(scanned_files),
     ]
 
     deduped: list[FindingCreate] = []
