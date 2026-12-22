@@ -112,3 +112,77 @@ def test_scan_python_ast_isolates_sql_variables_per_function_scope_and_integrate
     sql_findings = [item for item in result.findings if item.rule_id == "PY_SQL_INJECTION"]
     assert len(sql_findings) == 1
     assert sql_findings[0].line_number == 3
+
+
+def test_scan_python_ast_regression_pr31_edge_cases(tmp_path: Path) -> None:
+    # 1. Lexical import scoping + function decorators/defaults inspected in enclosing scope
+    (tmp_path / "scopes_and_imports.py").write_text(
+        "\n".join(
+            [
+                "import os",
+                "def run_shell():",
+                "    import subprocess as runner",
+                '    runner.run("id", shell=True)',
+                "",
+                "def safe_json():",
+                "    import json as runner",
+                '    return runner.dumps({"ok": True})',
+                "",
+                "def outer():",
+                "    if True:",
+                "        def inner(val=os.system('whoami')):",
+                '            q = f"SELECT * FROM t WHERE a={val}"',
+                "            return q",
+                '    q = "SELECT 1"',
+                "    cursor.execute(q)",
+                "",
+                "def multiline_and_aliases(x: str) -> None:",
+                '    q_direct = f"""\\nSELECT\\n  * FROM users WHERE id = {x}"""',
+                "    q_alias = q_direct",
+                "    cursor.execute(q_alias)",
+                '    cursor.execute(f"""\\nUPDATE\\n users SET active=1 WHERE id={x}""")',
+                '    q_rebound = f"SELECT * FROM users WHERE id={x}"',
+                '    q_rebound = "SELECT id FROM users WHERE id=%s"',
+                "    cursor.execute(q_rebound, (x,))",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 2. Implicitly concatenated secret + mixed statement on same line + 1500+ AST add chain
+    deep_chain = '"SELECT " + ' + " + ".join(f'"{i}"' for i in range(1500))
+    (tmp_path / "secrets_and_depth.py").write_text(
+        "\n".join(
+            [
+                'app.config["SECRET_KEY"] = "deployment_" "signing_975318642"; eval(user_expr)',
+                f"long_sql = {deep_chain}",
+                "cursor.execute(long_sql)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    findings = scan_python_ast(walk_source_files(tmp_path))
+
+    # Lexical import + defaults + SQL scoping assertions
+    by_rule_line = {(item.file_path, item.rule_id, item.line_number) for item in findings}
+    assert ("scopes_and_imports.py", "PY_COMMAND_INJECTION", 4) in by_rule_line
+    assert ("scopes_and_imports.py", "PY_COMMAND_INJECTION", 12) in by_rule_line
+    assert ("scopes_and_imports.py", "PY_SQL_INJECTION", 21) in by_rule_line
+    assert ("scopes_and_imports.py", "PY_SQL_INJECTION", 22) in by_rule_line
+    # Nested q must not taint line 16, and rebound safe q_rebound must not taint line 25
+    assert ("scopes_and_imports.py", "PY_SQL_INJECTION", 16) not in by_rule_line
+    assert ("scopes_and_imports.py", "PY_SQL_INJECTION", 25) not in by_rule_line
+
+    # Implicitly concatenated secret must be masked across ALL findings on line 1
+    mixed_findings = [item for item in findings if item.file_path == "secrets_and_depth.py"]
+    assert {item.rule_id for item in mixed_findings} == {
+        "PY_HARDCODED_FRAMEWORK_SECRET",
+        "PY_DYNAMIC_EVAL_EXEC",
+    }
+    for item in mixed_findings:
+        evidence = item.evidence_redacted or ""
+        assert "deployment_" not in evidence
+        assert "signing_975318642" not in evidence
