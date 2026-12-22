@@ -186,3 +186,66 @@ def test_scan_python_ast_regression_pr31_edge_cases(tmp_path: Path) -> None:
         evidence = item.evidence_redacted or ""
         assert "deployment_" not in evidence
         assert "signing_975318642" not in evidence
+
+
+def test_scan_python_ast_covers_keyword_ends_annotations_try_finally_and_branches(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "control_flow_and_exprs.py").write_text(
+        "\n".join(
+            [
+                "def keyword_at_end(val: str) -> None:",
+                '    cursor.execute(f"SELECT {val}")',
+                '    q = f"SELECT {val}"',
+                "    cursor.execute(q)",
+                "",
+                "def try_finally_sqli(x: str) -> None:",
+                '    q = "SELECT 1"',
+                "    try:",
+                "        pass",
+                "    except Exception:",
+                '        q = f"SELECT * FROM t WHERE id={x}"',
+                "    finally:",
+                "        cursor.execute(q)",
+                "",
+                "def optional_static_sqli(x: str, use_static: bool) -> None:",
+                '    q = f"SELECT * FROM t WHERE id={x}"',
+                "    if use_static:",
+                '        q = "SELECT 1"',
+                "    cursor.execute(q)",
+                "",
+                "def expr_positions(a: eval(expr1)) -> eval(expr2):",
+                "    match a:",
+                "        case _ if eval(expr3):",
+                "            pass",
+                "    try:",
+                "        pass",
+                "    except eval(expr4):",
+                "        pass",
+                "",
+                "class Meta(metaclass=eval(expr5)):",
+                "    pass",
+                "",
+                'SECRET_KEY = "binop_secret_" + "value_12345678"',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    findings = scan_python_ast(walk_source_files(tmp_path))
+    by_rule_line = {(item.rule_id, item.line_number) for item in findings}
+
+    assert ("PY_SQL_INJECTION", 2) in by_rule_line
+    assert ("PY_SQL_INJECTION", 4) in by_rule_line
+    assert ("PY_SQL_INJECTION", 13) in by_rule_line
+    assert ("PY_SQL_INJECTION", 19) in by_rule_line
+
+    eval_lines = {item.line_number for item in findings if item.rule_id == "PY_DYNAMIC_EVAL_EXEC"}
+    assert {21, 23, 27, 30} <= eval_lines
+
+    secret_findings = [item for item in findings if item.rule_id == "PY_HARDCODED_FRAMEWORK_SECRET"]
+    assert len(secret_findings) == 1
+    evidence = secret_findings[0].evidence_redacted or ""
+    assert "binop_secret_" not in evidence
+    assert "value_12345678" not in evidence
