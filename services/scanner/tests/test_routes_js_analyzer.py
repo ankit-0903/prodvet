@@ -147,3 +147,132 @@ def test_scan_js_routes_detects_nextjs_app_router_and_pages_api_issues(tmp_path:
     assert ("src/pages/api/billing.ts", "ROUTE_UNVALIDATED_BODY") in by_file
     assert all(item.file_path != "src/app/api/projects/route.ts" for item in findings)
     assert all(item.file_path != "src/pages/api/profile.ts" for item in findings)
+
+
+def test_scan_js_routes_regression_pr30_edge_cases(tmp_path: Path) -> None:
+    # 1. App Router outside /api/ + destructured { params } signature + export const arrow body
+    orders_route = tmp_path / "src" / "app" / "orders" / "route.ts"
+    orders_route.parent.mkdir(parents=True)
+    orders_route.write_text(
+        "\n".join(
+            [
+                "export async function POST(",
+                "  req: Request,",
+                "  { params }: { params: Promise<{ id: string }> },",
+                ") {",
+                "  await prisma.order.create({ data: await req.json() });",
+                "  return Response.json({ id: (await params).id });",
+                "}",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    arrow_route = tmp_path / "src" / "app" / "protected" / "route.ts"
+    arrow_route.parent.mkdir(parents=True)
+    arrow_route.write_text(
+        "\n".join(
+            [
+                'import { z } from "zod";',
+                "const input = z.object({ title: z.string() });",
+                "export const POST = async (req: Request) => {",
+                "  const session = await getServerSession();",
+                "  if (!session) return Response.json({ error: 'unauth' }, { status: 401 });",
+                "  const body = await req.json();",
+                "  const parsed = input.parse(body);",
+                "  return Response.json({ parsed });",
+                "};",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 2. Pages default handler ident, public filename, look-alike, public body audit
+    deferred_page = tmp_path / "pages" / "api" / "invoices.ts"
+    deferred_page.parent.mkdir(parents=True)
+    deferred_page.write_text(
+        "\n".join(
+            [
+                "const handler = async (req, res) => {",
+                "  await prisma.invoice.create({ data: req.body });",
+                "  res.status(201).json({ ok: true });",
+                "};",
+                "export default handler;",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    login_page = tmp_path / "pages" / "api" / "login.ts"
+    login_page.write_text(
+        "\n".join(
+            [
+                "export default async function handler(req, res) {",
+                "  await prisma.user.create({ data: req.body });",
+                "  res.status(200).json({ ok: true });",
+                "}",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    lookalike_page = tmp_path / "pages" / "api" / "healthcheck-admin.ts"
+    lookalike_page.write_text(
+        "export default async function handler(_req, res) {\n  res.json({ ok: true });\n}\n",
+        encoding="utf-8",
+    )
+
+    # 3. Non-router receivers, same-line middleware, prefix scoping, Fastify request.body
+    (tmp_path / "non_routes.ts").write_text(
+        "\n".join(
+            [
+                'import axios from "axios";',
+                "const cache = new Map<string, string>();",
+                'cache.delete("user");',
+                'await axios.post("/orders", payload);',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    (tmp_path / "scoped_express.ts").write_text(
+        "\n".join(
+            [
+                'import { Router } from "express";',
+                "const sameLine = Router();",
+                'sameLine.use(requireAuth); sameLine.post("/items", async (_req, res) => '
+                "{ res.json({ ok: true }); });",
+                "const scoped = Router();",
+                'scoped.use("/private", requireAuth);',
+                'scoped.post("/orders", async (request, reply) => {',
+                "  await prisma.user.create({ data: request.body });",
+                "  reply.send({ ok: true });",
+                "});",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    findings = scan_js_routes(walk_source_files(tmp_path))
+    by_file = {(item.file_path, item.rule_id) for item in findings}
+
+    assert ("src/app/orders/route.ts", "ROUTE_NEXTJS_MISSING_AUTH") in by_file
+    assert ("src/app/orders/route.ts", "DB_ORM_MASS_ASSIGNMENT") in by_file
+    assert all(item.file_path != "src/app/protected/route.ts" for item in findings)
+
+    assert ("pages/api/invoices.ts", "ROUTE_NEXTJS_MISSING_AUTH") in by_file
+    assert ("pages/api/invoices.ts", "DB_ORM_MASS_ASSIGNMENT") in by_file
+    assert ("pages/api/login.ts", "ROUTE_NEXTJS_MISSING_AUTH") not in by_file
+    assert ("pages/api/login.ts", "DB_ORM_MASS_ASSIGNMENT") in by_file
+    assert ("pages/api/healthcheck-admin.ts", "ROUTE_NEXTJS_MISSING_AUTH") in by_file
+
+    assert all(item.file_path != "non_routes.ts" for item in findings)
+    assert ("scoped_express.ts", "ROUTE_EXPRESS_MISSING_AUTH") in by_file
+    assert ("scoped_express.ts", "DB_ORM_MASS_ASSIGNMENT") in by_file
+    assert sum(1 for item in findings if item.file_path == "scoped_express.ts") == 2
