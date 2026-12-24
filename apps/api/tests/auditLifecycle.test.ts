@@ -14,8 +14,10 @@ import {
   markAuditRunRunning,
 } from "../src/repositories/auditRunsRepo.js";
 import {
+  computeAuditScoreProjection,
   insertFindingsForAuditRun,
   listFindingsByAuditRunForUser,
+  summarizeFindingsByCategory,
   summarizeFindingSeverities,
   updateFindingStatusForUser,
 } from "../src/repositories/findingsRepo.js";
@@ -339,6 +341,58 @@ describe("auditRunsRepo and findingsRepo", () => {
       ]),
     ).toEqual({ critical: 1, high: 2, medium: 0, low: 1, total: 4 });
   });
+
+  it("computes category breakdown and triage-aware Fix-or-Rebuild score projections", () => {
+    const categories = summarizeFindingsByCategory([
+      { category: "secrets", severity: "critical" },
+      { category: "config", severity: "medium" },
+      { category: "dependencies", severity: "low" },
+    ]);
+
+    expect(categories).toHaveLength(6);
+    expect(categories[0]).toMatchObject({
+      category: "secrets",
+      findingCount: 1,
+      critical: 1,
+      weightedPoints: 34,
+      riskScore: 34,
+      status: "fail",
+    });
+
+    const initialProjection = computeAuditScoreProjection([
+      { category: "secrets", severity: "critical", status: "open" },
+      { category: "config", severity: "medium", status: "acknowledged" },
+      { category: "dependencies", severity: "low", status: "open" },
+    ]);
+    expect(initialProjection).toMatchObject({
+      activeRiskScore: 53,
+      projectedVerdict: "rebuild_recommended",
+      openFindingCount: 3,
+      resolvedFindingCount: 0,
+    });
+
+    const afterFixingSecret = computeAuditScoreProjection([
+      { category: "secrets", severity: "critical", status: "fixed" },
+      { category: "config", severity: "medium", status: "acknowledged" },
+      { category: "dependencies", severity: "low", status: "false_positive" },
+    ]);
+    expect(afterFixingSecret).toMatchObject({
+      activeRiskScore: 7,
+      projectedVerdict: "fix_required",
+      openFindingCount: 1,
+      resolvedFindingCount: 2,
+    });
+
+    const allResolved = computeAuditScoreProjection([
+      { category: "secrets", severity: "critical", status: "fixed" },
+    ]);
+    expect(allResolved).toMatchObject({
+      activeRiskScore: 0,
+      projectedVerdict: "production_ready",
+      openFindingCount: 0,
+      resolvedFindingCount: 1,
+    });
+  });
 });
 
 describe("RedisAuditJobQueue", () => {
@@ -408,6 +462,20 @@ describe("HttpScannerClient and sanitizeDiagnosticMessage", () => {
             risk_score: 88,
             verdict: "rebuild_recommended",
             summary: "Critical issues detected",
+            category_breakdown: [
+              {
+                category: "database",
+                finding_count: 1,
+                critical: 1,
+                high: 0,
+                medium: 0,
+                low: 0,
+                weighted_points: 31,
+                risk_score: 31,
+                status: "fail",
+              },
+            ],
+            verdict_rationale: ["Database SQL injection detected."],
             findings: [
               {
                 rule_id: "PY_SQLI",
@@ -445,6 +513,13 @@ describe("HttpScannerClient and sanitizeDiagnosticMessage", () => {
       filesScanned: 12,
       riskScore: 88,
       verdict: "rebuild_recommended",
+      verdictRationale: ["Database SQL injection detected."],
+    });
+    expect(result.categoryBreakdown?.[0]).toMatchObject({
+      category: "database",
+      weightedPoints: 31,
+      riskScore: 31,
+      status: "fail",
     });
     expect(result.findings[0]).toMatchObject({
       ruleId: "PY_SQLI",
