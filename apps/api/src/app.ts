@@ -6,14 +6,21 @@ import helmet from "helmet";
 import { loadEnv, type Env } from "./config/env.js";
 import { checkDatabaseReady, type QueryExecutor } from "./db/pool.js";
 import { checkRedisReady, type RedisExecutor } from "./db/redis.js";
+import { createAuditsRouter } from "./routes/audits.js";
 import { createAuthRouter } from "./routes/auth.js";
 import { createRepositoriesRouter } from "./routes/repositories.js";
+import {
+  isRedisQueueClient,
+  RedisAuditJobQueue,
+  type AuditJobQueue,
+} from "./services/auditQueue.js";
 import type { GitHubOAuthClient } from "./services/githubOAuth.js";
 import { SESSION_COOKIE_NAME } from "./utils/jwt.js";
 
 export interface AppDeps {
   db?: QueryExecutor;
   redis?: RedisExecutor;
+  auditQueue?: AuditJobQueue;
   githubOAuth?: GitHubOAuthClient;
 }
 
@@ -102,6 +109,20 @@ export function createApp(env: Env = loadEnv(), deps: AppDeps = {}) {
     createRepositoriesRouter(env, {
       db: deps.db,
       redis: deps.redis,
+      csrfProtection: doubleCsrfProtection,
+    }),
+  );
+
+  const auditQueue =
+    deps.auditQueue ??
+    (isRedisQueueClient(deps.redis) ? new RedisAuditJobQueue(deps.redis) : undefined);
+
+  app.use(
+    "/api",
+    createAuditsRouter(env, {
+      db: deps.db,
+      redis: deps.redis,
+      auditQueue,
       csrfProtection: doubleCsrfProtection,
     }),
   );

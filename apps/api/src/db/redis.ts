@@ -15,6 +15,17 @@ export interface RedisExecutor {
 }
 
 /**
+ * Minimal Redis list queue interface for audit job producers and consumers.
+ */
+export interface RedisQueueClient {
+  lpush(key: string, ...elements: string[]): Promise<number>;
+  rpop(key: string): Promise<string | null>;
+  brpop?(key: string, timeoutSeconds: number): Promise<[string, string] | null>;
+  llen(key: string): Promise<number>;
+  quit(): Promise<string>;
+}
+
+/**
  * Create a configured ioredis client for rate limiting and job queuing.
  */
 export function createRedisClient(redisUrl: string): Redis {
@@ -22,6 +33,18 @@ export function createRedisClient(redisUrl: string): Redis {
     maxRetriesPerRequest: 2,
     connectTimeout: 5_000,
     commandTimeout: 3_000,
+    lazyConnect: true,
+  });
+}
+
+/**
+ * Create a dedicated ioredis client for blocking queue reads (BRPOP) without
+ * a short commandTimeout that would abort idle waits.
+ */
+export function createRedisBlockingClient(redisUrl: string): Redis {
+  return new Redis(redisUrl, {
+    maxRetriesPerRequest: null,
+    connectTimeout: 5_000,
     lazyConnect: true,
   });
 }
