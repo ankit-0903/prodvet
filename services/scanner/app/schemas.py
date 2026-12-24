@@ -4,6 +4,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, SecretStr, field_validator
 
 Category = Literal["secrets", "auth", "database", "config", "dependencies", "architecture"]
+CategoryStatus = Literal["pass", "warn", "fail"]
 Severity = Literal["critical", "high", "medium", "low"]
 Verdict = Literal["production_ready", "fix_required", "rebuild_recommended"]
 
@@ -86,6 +87,20 @@ class FindingCreate(BaseModel):
     remediation: str = Field(..., min_length=1)
 
 
+class CategoryScore(BaseModel):
+    """Per-category risk breakdown for a security scan."""
+
+    category: Category
+    finding_count: int = Field(default=0, ge=0)
+    critical: int = Field(default=0, ge=0)
+    high: int = Field(default=0, ge=0)
+    medium: int = Field(default=0, ge=0)
+    low: int = Field(default=0, ge=0)
+    weighted_points: int = Field(default=0, ge=0)
+    risk_score: int = Field(default=0, ge=0, le=100)
+    status: CategoryStatus = "pass"
+
+
 class ScanResult(BaseModel):
     """Complete deterministic + AI-assisted scan outcome for a repository snapshot."""
 
@@ -97,4 +112,6 @@ class ScanResult(BaseModel):
     risk_score: int = Field(default=0, ge=0, le=100)
     verdict: Verdict = "production_ready"
     summary: str = ""
+    category_breakdown: list[CategoryScore] = Field(default_factory=list)
+    verdict_rationale: list[str] = Field(default_factory=list)
     findings: list[FindingCreate] = Field(default_factory=list)
