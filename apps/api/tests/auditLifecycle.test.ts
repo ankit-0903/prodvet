@@ -618,7 +618,7 @@ describe("auditWorker", () => {
       riskScore: 42,
       verdict: "fix_required",
       findingsInserted: 1,
-      auditLogs: ["audit.completed"],
+      auditLogs: ["scan.completed"],
     });
   });
 
@@ -689,7 +689,7 @@ describe("auditWorker", () => {
     expect(outcome.status).toBe("failed");
     expect(storedFailureSummary).toBe("Clone failed with token [REDACTED]");
     expect(storedFailureSummary).not.toContain(plainToken);
-    expect(auditLogs).toEqual(["audit.failed"]);
+    expect(auditLogs).toEqual(["scan.failed"]);
   });
 
   it("starts and stops background AuditWorker cleanly", async () => {
