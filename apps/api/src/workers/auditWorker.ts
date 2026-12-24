@@ -107,7 +107,7 @@ export async function processAuditJob(
       });
     });
 
-    await bestEffortAuditLog(deps.db, job.userId, "audit.completed", job.auditRunId, {
+    await bestEffortAuditLog(deps.db, job.userId, "scan.completed", job.auditRunId, {
       repositoryId: repository.id,
       ref: job.ref,
       commitSha: scanResult.commitSha,
@@ -124,7 +124,7 @@ export async function processAuditJob(
     );
 
     await markAuditRunFailed(deps.db, job.auditRunId, safeReason);
-    await bestEffortAuditLog(deps.db, job.userId, "audit.failed", job.auditRunId, {
+    await bestEffortAuditLog(deps.db, job.userId, "scan.failed", job.auditRunId, {
       repositoryId: repository.id,
       ref: job.ref,
       reason: safeReason,

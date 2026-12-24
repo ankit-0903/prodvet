@@ -1,4 +1,4 @@
-import { Router, type RequestHandler, type Response } from "express";
+import { Router, type NextFunction, type RequestHandler, type Response } from "express";
 import { z } from "zod";
 import type { Env } from "../config/env.js";
 import type { QueryExecutor } from "../db/pool.js";
@@ -193,7 +193,7 @@ export function createAuditsRouter(env: Env, deps: AuditsRouterDeps = {}): Route
         try {
           await recordAuditLog(deps.db, {
             actorUserId: req.user!.id,
-            action: "audit.queued",
+            action: "scan.requested",
             resourceType: "audit_run",
             resourceId: auditRun.id,
             metadata: {
@@ -265,51 +265,54 @@ export function createAuditsRouter(env: Env, deps: AuditsRouterDeps = {}): Route
     },
   );
 
-  router.get(
-    "/audits/:auditId",
-    ...routeMiddleware,
-    async (req: AuthenticatedRequest, res, next) => {
-      if (!requireDatabase(deps, res)) {
+  const handleGetAuditDetail = async (
+    req: AuthenticatedRequest,
+    res: Response,
+    next: NextFunction,
+  ): Promise<void> => {
+    if (!requireDatabase(deps, res)) {
+      return;
+    }
+
+    const parsedAuditId = resourceIdSchema.safeParse(req.params.auditId ?? req.params.id);
+    if (!parsedAuditId.success) {
+      sendInvalidId(res);
+      return;
+    }
+
+    try {
+      const auditRun = await findAuditRunByIdForUser(
+        deps.db,
+        parsedAuditId.data,
+        req.user!.id,
+      );
+      if (!auditRun) {
+        res.status(404).json({
+          error: "audit_not_found",
+          message: "Audit run not found",
+        });
         return;
       }
 
-      const parsedAuditId = resourceIdSchema.safeParse(req.params.auditId);
-      if (!parsedAuditId.success) {
+      const findings = await listFindingsByAuditRunForUser(
+        deps.db,
+        auditRun.id,
+        req.user!.id,
+      );
+      const breakdown = summarizeFindingSeverities(findings);
+
+      res.status(200).json({ auditRun, findings, breakdown });
+    } catch (err) {
+      if (isInvalidUuidDatabaseError(err)) {
         sendInvalidId(res);
         return;
       }
+      next(err);
+    }
+  };
 
-      try {
-        const auditRun = await findAuditRunByIdForUser(
-          deps.db,
-          parsedAuditId.data,
-          req.user!.id,
-        );
-        if (!auditRun) {
-          res.status(404).json({
-            error: "audit_not_found",
-            message: "Audit run not found",
-          });
-          return;
-        }
-
-        const findings = await listFindingsByAuditRunForUser(
-          deps.db,
-          auditRun.id,
-          req.user!.id,
-        );
-        const breakdown = summarizeFindingSeverities(findings);
-
-        res.status(200).json({ auditRun, findings, breakdown });
-      } catch (err) {
-        if (isInvalidUuidDatabaseError(err)) {
-          sendInvalidId(res);
-          return;
-        }
-        next(err);
-      }
-    },
-  );
+  router.get("/audits/:auditId", ...routeMiddleware, handleGetAuditDetail);
+  router.get("/scans/:id", ...routeMiddleware, handleGetAuditDetail);
 
   router.patch(
     "/findings/:findingId",

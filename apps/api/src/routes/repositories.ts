@@ -37,14 +37,13 @@ export function createRepositoriesRouter(
     message: "Too many repository requests, please try again later.",
   });
 
-  // Authenticate before CSRF and rate limiting so unauthenticated calls always return 401.
-  router.use(requireAuth);
-  if (deps.csrfProtection) {
-    router.use(deps.csrfProtection);
-  }
-  router.use(repoRateLimiter);
+  // Apply auth, CSRF, and rate limiting only to repository routes so nested
+  // /api/repositories/:id/scans and /audits requests are not double-counted.
+  const routeMiddleware: RequestHandler[] = deps.csrfProtection
+    ? [requireAuth, deps.csrfProtection, repoRateLimiter]
+    : [requireAuth, repoRateLimiter];
 
-  router.get("/", async (req: AuthenticatedRequest, res, next) => {
+  router.get("/", ...routeMiddleware, async (req: AuthenticatedRequest, res, next) => {
     if (!deps.db) {
       res.status(503).json({
         error: "database_unconfigured",
@@ -61,7 +60,7 @@ export function createRepositoriesRouter(
     }
   });
 
-  router.post("/", async (req: AuthenticatedRequest, res, next) => {
+  router.post("/", ...routeMiddleware, async (req: AuthenticatedRequest, res, next) => {
     if (!deps.db) {
       res.status(503).json({
         error: "database_unconfigured",

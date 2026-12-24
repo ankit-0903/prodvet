@@ -411,7 +411,7 @@ describe("Audits API routes", () => {
       .send({ status: "fixed" });
     expect(patchRes.status).toBe(200);
     expect(patchRes.body.finding.status).toBe("fixed");
-    expect(auditLogs).toEqual(["audit.queued", "finding.status_updated"]);
+    expect(auditLogs).toEqual(["scan.requested", "finding.status_updated"]);
   });
 
   it("blocks cross-tenant access and marks audit failed when queue push fails", async () => {
