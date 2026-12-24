@@ -1,9 +1,13 @@
 import request, { type Response } from "supertest";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.js";
 import { loadEnv } from "../src/config/env.js";
 import type { TransactionalExecutor } from "../src/db/pool.js";
 import type { RedisExecutor, RedisQueueClient } from "../src/db/redis.js";
+import {
+  SLIDING_WINDOW_DECREMENT_LUA,
+  SLIDING_WINDOW_INCREMENT_LUA,
+} from "../src/middleware/rateLimit.js";
 import { RedisAuditJobQueue } from "../src/services/auditQueue.js";
 import { HttpScannerClient } from "../src/services/scannerClient.js";
 import { encryptSecret } from "../src/utils/crypto.js";
@@ -29,11 +33,16 @@ function extractCookiePair(res: Response, name: string): string {
   return match.split(";")[0];
 }
 
-function createFullInMemoryRedis(): RedisExecutor & RedisQueueClient {
+function createFullInMemoryRedis(): RedisExecutor &
+  RedisQueueClient & {
+    evalCalls: Array<{ script: string; args: Array<string | number> }>;
+  } {
   const lists = new Map<string, string[]>();
   const zsets = new Map<string, Array<{ score: number; member: string }>>();
+  const evalCalls: Array<{ script: string; args: Array<string | number> }> = [];
 
   return {
+    evalCalls,
     ping: async () => "PONG",
     del: async (...keys) => {
       let deleted = 0;
@@ -45,12 +54,17 @@ function createFullInMemoryRedis(): RedisExecutor & RedisQueueClient {
       return deleted;
     },
     eval: async (script, _numkeys, ...args) => {
+      evalCalls.push({ script, args });
       const key = String(args[0]);
-      if (script.includes("ZPOPMAX")) {
+      if (script === SLIDING_WINDOW_DECREMENT_LUA) {
         const entries = zsets.get(key) ?? [];
         entries.pop();
         zsets.set(key, entries);
         return 1;
+      }
+
+      if (script !== SLIDING_WINDOW_INCREMENT_LUA) {
+        throw new Error("Unexpected Lua script passed to Redis eval");
       }
 
       const now = Number(args[1]);
@@ -185,39 +199,20 @@ function createTransactionalAuditDb(options: {
     },
   ];
 
-  let auditRuns: StoredAuditRun[] = [];
-  let findings: StoredFinding[] = [];
+  let committedAuditRuns: StoredAuditRun[] = [];
+  let committedFindings: StoredFinding[] = [];
   const auditLogs: StoredAuditLog[] = [];
-  let txDepth = 0;
-  let snapshot: {
+
+  interface MutableDbState {
     auditRuns: StoredAuditRun[];
     findings: StoredFinding[];
-  } | null = null;
+  }
 
-  const executeQuery = async (text: string, params: readonly unknown[] = []) => {
-    if (text === "BEGIN") {
-      txDepth += 1;
-      snapshot = {
-        auditRuns: auditRuns.map((a) => ({ ...a })),
-        findings: findings.map((f) => ({ ...f })),
-      };
-      return { rows: [], rowCount: 0 } as never;
-    }
-    if (text === "COMMIT") {
-      txDepth = Math.max(0, txDepth - 1);
-      snapshot = null;
-      return { rows: [], rowCount: 0 } as never;
-    }
-    if (text === "ROLLBACK") {
-      if (txDepth > 0 && snapshot) {
-        auditRuns = snapshot.auditRuns;
-        findings = snapshot.findings;
-      }
-      txDepth = 0;
-      snapshot = null;
-      return { rows: [], rowCount: 0 } as never;
-    }
-
+  const runStatement = async (
+    state: MutableDbState,
+    text: string,
+    params: readonly unknown[] = [],
+  ) => {
     if (text.includes("SELECT encrypted_github_token FROM users")) {
       const user = users.find((u) => u.id === String(params[0]));
       return {
@@ -238,7 +233,7 @@ function createTransactionalAuditDb(options: {
 
     if (text.includes("INSERT INTO audit_runs")) {
       const created: StoredAuditRun = {
-        id: `scan-${auditRuns.length + 1}`,
+        id: `scan-${state.auditRuns.length + 1}`,
         repository_id: String(params[0]),
         triggered_by: params[1] ? String(params[1]) : null,
         commit_sha: null,
@@ -250,12 +245,12 @@ function createTransactionalAuditDb(options: {
         completed_at: null,
         created_at: new Date(),
       };
-      auditRuns.unshift(created);
+      state.auditRuns.unshift(created);
       return { rows: [created], rowCount: 1 } as never;
     }
 
     if (text.includes("SET status = 'running'")) {
-      const run = auditRuns.find(
+      const run = state.auditRuns.find(
         (a) => a.id === String(params[0]) && a.status === "queued",
       );
       if (!run) {
@@ -270,7 +265,7 @@ function createTransactionalAuditDb(options: {
       const inserted: StoredFinding[] = [];
       for (let i = 0; i < params.length; i += 10) {
         const created: StoredFinding = {
-          id: `finding-${findings.length + 1}`,
+          id: `finding-${state.findings.length + 1}`,
           audit_run_id: String(params[i]),
           rule_id: String(params[i + 1]),
           category: String(params[i + 2]),
@@ -284,7 +279,7 @@ function createTransactionalAuditDb(options: {
           status: "open",
           created_at: new Date(),
         };
-        findings.push(created);
+        state.findings.push(created);
         inserted.push(created);
       }
       return { rows: inserted, rowCount: inserted.length } as never;
@@ -296,7 +291,7 @@ function createTransactionalAuditDb(options: {
           `Database write failed near token=${options.encryptedTokenUserA}`,
         );
       }
-      const run = auditRuns.find((a) => a.id === String(params[0]));
+      const run = state.auditRuns.find((a) => a.id === String(params[0]));
       if (!run) {
         return { rows: [], rowCount: 0 } as never;
       }
@@ -310,7 +305,7 @@ function createTransactionalAuditDb(options: {
     }
 
     if (text.includes("SET status = 'failed'")) {
-      const run = auditRuns.find((a) => a.id === String(params[0]));
+      const run = state.auditRuns.find((a) => a.id === String(params[0]));
       if (!run) {
         return { rows: [], rowCount: 0 } as never;
       }
@@ -324,7 +319,7 @@ function createTransactionalAuditDb(options: {
       text.includes("FROM audit_runs ar") &&
       text.includes("WHERE ar.id = $1 AND r.user_id = $2")
     ) {
-      const run = auditRuns.find((a) => a.id === String(params[0]));
+      const run = state.auditRuns.find((a) => a.id === String(params[0]));
       const repo = run
         ? repositories.find(
             (r) => r.id === run.repository_id && r.user_id === String(params[1]),
@@ -351,7 +346,7 @@ function createTransactionalAuditDb(options: {
       text.includes("FROM findings f") &&
       text.includes("WHERE f.audit_run_id = $1 AND r.user_id = $2")
     ) {
-      const run = auditRuns.find((a) => a.id === String(params[0]));
+      const run = state.auditRuns.find((a) => a.id === String(params[0]));
       const repo = run
         ? repositories.find(
             (r) => r.id === run.repository_id && r.user_id === String(params[1]),
@@ -360,22 +355,28 @@ function createTransactionalAuditDb(options: {
       if (!run || !repo) {
         return { rows: [], rowCount: 0 } as never;
       }
-      const rows = findings
-        .filter((f) => f.audit_run_id === run.id)
-        .sort((a, b) => {
-          const sevDiff = SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity];
-          if (sevDiff !== 0) {
-            return sevDiff;
-          }
-          const pathDiff = a.file_path.localeCompare(b.file_path);
-          if (pathDiff !== 0) {
-            return pathDiff;
-          }
-          return (
-            (a.line_number ?? Number.MAX_SAFE_INTEGER) -
-            (b.line_number ?? Number.MAX_SAFE_INTEGER)
-          );
-        });
+      const matching = state.findings.filter((f) => f.audit_run_id === run.id);
+      const hasProductionSeverityOrderBy =
+        /ORDER BY[\s\S]*CASE f\.severity[\s\S]*WHEN 'critical' THEN 1[\s\S]*WHEN 'high' THEN 2[\s\S]*WHEN 'medium' THEN 3[\s\S]*ELSE 4[\s\S]*END ASC/i.test(
+          text,
+        );
+      if (!hasProductionSeverityOrderBy) {
+        return { rows: matching, rowCount: matching.length } as never;
+      }
+      const rows = [...matching].sort((a, b) => {
+        const sevDiff = SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity];
+        if (sevDiff !== 0) {
+          return sevDiff;
+        }
+        const pathDiff = a.file_path.localeCompare(b.file_path);
+        if (pathDiff !== 0) {
+          return pathDiff;
+        }
+        return (
+          (a.line_number ?? Number.MAX_SAFE_INTEGER) -
+          (b.line_number ?? Number.MAX_SAFE_INTEGER)
+        );
+      });
       return { rows, rowCount: rows.length } as never;
     }
 
@@ -396,18 +397,67 @@ function createTransactionalAuditDb(options: {
     return { rows: [], rowCount: 0 } as never;
   };
 
+  const poolState: MutableDbState = {
+    get auditRuns() {
+      return committedAuditRuns;
+    },
+    set auditRuns(value) {
+      committedAuditRuns = value;
+    },
+    get findings() {
+      return committedFindings;
+    },
+    set findings(value) {
+      committedFindings = value;
+    },
+  };
+
   const db: TransactionalExecutor = {
-    query: executeQuery,
-    connect: async () => ({
-      query: executeQuery,
-      release: () => {},
-    }),
+    query: (text, params = []) => runStatement(poolState, text, params),
+    connect: async () => {
+      let inTransaction = false;
+      let stagedState: MutableDbState | null = null;
+      return {
+        query: async (text, params = []) => {
+          if (text === "BEGIN") {
+            inTransaction = true;
+            stagedState = {
+              auditRuns: committedAuditRuns.map((a) => ({ ...a })),
+              findings: committedFindings.map((f) => ({ ...f })),
+            };
+            return { rows: [], rowCount: 0 } as never;
+          }
+          if (text === "COMMIT") {
+            if (inTransaction && stagedState) {
+              committedAuditRuns = stagedState.auditRuns;
+              committedFindings = stagedState.findings;
+            }
+            inTransaction = false;
+            stagedState = null;
+            return { rows: [], rowCount: 0 } as never;
+          }
+          if (text === "ROLLBACK") {
+            // Only discard writes staged on this checked-out transaction client;
+            // autocommit writes via db.query() remain persisted.
+            inTransaction = false;
+            stagedState = null;
+            return { rows: [], rowCount: 0 } as never;
+          }
+          const targetState = inTransaction && stagedState ? stagedState : poolState;
+          return runStatement(targetState, text, params);
+        },
+        release: () => {
+          inTransaction = false;
+          stagedState = null;
+        },
+      };
+    },
   };
 
   return {
     db,
-    getAuditRuns: () => auditRuns,
-    getFindings: () => findings,
+    getAuditRuns: () => committedAuditRuns,
+    getFindings: () => committedFindings,
     getAuditLogs: () => auditLogs,
   };
 }
@@ -697,7 +747,7 @@ describe("Issue #29 scan submission, worker lifecycle, and persistence integrati
     expect(JSON.stringify(logs)).not.toContain(oauthSecret);
   });
 
-  it("enforces Redis sliding-window rate limits with 429 and Retry-After headers", async () => {
+  it("enforces Redis sliding-window rate limits with 429 and recovers after window expiry", async () => {
     const env = createTestEnv();
     const store = createTransactionalAuditDb({
       encryptedTokenUserA: encryptSecret("gho_dummy_token", env.TOKEN_ENCRYPTION_KEY),
@@ -711,25 +761,43 @@ describe("Issue #29 scan submission, worker lifecycle, and persistence integrati
       auditQueue: queue,
     });
 
-    const tokenA = signSessionToken(
-      { id: "user-a", githubId: 101, username: "ankit-0903" },
-      env.JWT_SECRET,
-    );
-    const cookieA = `${SESSION_COOKIE_NAME}=${tokenA}`;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(1_700_000_000_000));
+    try {
+      const tokenA = signSessionToken(
+        { id: "user-a", githubId: 101, username: "ankit-0903" },
+        env.JWT_SECRET,
+      );
+      const cookieA = `${SESSION_COOKIE_NAME}=${tokenA}`;
 
-    for (let i = 0; i < 60; i += 1) {
-      const okRes = await request(app)
+      for (let i = 0; i < 60; i += 1) {
+        const okRes = await request(app)
+          .get("/api/repositories/repo-user-a/audits")
+          .set("Cookie", cookieA);
+        expect(okRes.status).toBe(200);
+        expect(okRes.headers["x-ratelimit-limit"]).toBe("60");
+      }
+
+      const blockedRes = await request(app)
         .get("/api/repositories/repo-user-a/audits")
         .set("Cookie", cookieA);
-      expect(okRes.status).toBe(200);
-      expect(okRes.headers["x-ratelimit-limit"]).toBe("60");
-    }
+      expect(blockedRes.status).toBe(429);
+      expect(blockedRes.headers["retry-after"]).toBeDefined();
+      expect(blockedRes.body.message).toMatch(/too many audit requests/i);
 
-    const blockedRes = await request(app)
-      .get("/api/repositories/repo-user-a/audits")
-      .set("Cookie", cookieA);
-    expect(blockedRes.status).toBe(429);
-    expect(blockedRes.headers["retry-after"]).toBeDefined();
-    expect(blockedRes.body.message).toMatch(/too many audit requests/i);
+      // Verify the production Lua script actually ran ZREMRANGEBYSCORE + ZCARD + ZADD
+      expect(redis.evalCalls[0]?.script).toBe(SLIDING_WINDOW_INCREMENT_LUA);
+      expect(SLIDING_WINDOW_INCREMENT_LUA).toContain("ZREMRANGEBYSCORE");
+
+      // Advance Date past the 15-minute sliding window; client should be admitted again
+      vi.advanceTimersByTime(15 * 60 * 1000 + 1);
+      const recoveredRes = await request(app)
+        .get("/api/repositories/repo-user-a/audits")
+        .set("Cookie", cookieA);
+      expect(recoveredRes.status).toBe(200);
+      expect(recoveredRes.headers["x-ratelimit-remaining"]).toBe("59");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
