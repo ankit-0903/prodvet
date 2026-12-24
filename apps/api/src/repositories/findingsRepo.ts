@@ -1,4 +1,5 @@
 import type { QueryExecutor } from "../db/pool.js";
+import type { AuditVerdict } from "./auditRunsRepo.js";
 
 export type FindingCategory =
   "secrets" | "auth" | "database" | "config" | "dependencies" | "architecture";
@@ -41,6 +42,28 @@ export interface FindingSeverityBreakdown {
   medium: number;
   low: number;
   total: number;
+}
+
+export type CategoryScoreStatus = "pass" | "warn" | "fail";
+
+export interface CategoryScoreRecord {
+  category: FindingCategory;
+  findingCount: number;
+  critical: number;
+  high: number;
+  medium: number;
+  low: number;
+  weightedPoints: number;
+  riskScore: number;
+  status: CategoryScoreStatus;
+}
+
+export interface AuditScoreProjection {
+  activeRiskScore: number;
+  projectedVerdict: AuditVerdict;
+  openFindingCount: number;
+  resolvedFindingCount: number;
+  verdictRationale: string[];
 }
 
 interface FindingRow {
@@ -217,4 +240,186 @@ export function summarizeFindingSeverities(
   }
 
   return breakdown;
+}
+
+const CATEGORY_ORDER: readonly FindingCategory[] = [
+  "secrets",
+  "auth",
+  "database",
+  "config",
+  "dependencies",
+  "architecture",
+];
+
+const SEVERITY_WEIGHTS: Record<FindingSeverity, number> = {
+  critical: 25,
+  high: 15,
+  medium: 7,
+  low: 3,
+};
+
+const CATEGORY_MULTIPLIERS: Record<FindingCategory, number> = {
+  secrets: 1.35,
+  auth: 1.25,
+  database: 1.25,
+  architecture: 1.1,
+  config: 1.0,
+  dependencies: 0.9,
+};
+
+const REBUILD_RISK_SCORE_THRESHOLD = 60;
+const REBUILD_CRITICAL_COUNT_THRESHOLD = 2;
+const MULTI_DOMAIN_PENALTY_MIN_CATEGORIES = 3;
+const MULTI_DOMAIN_PENALTY_POINTS = 10;
+
+/**
+ * Compute per-category weighted scores matching the Python scanner scoring rubric.
+ */
+export function summarizeFindingsByCategory(
+  findings: readonly Pick<FindingRecord, "category" | "severity">[],
+): CategoryScoreRecord[] {
+  const buckets = new Map<
+    FindingCategory,
+    Array<Pick<FindingRecord, "category" | "severity">>
+  >();
+  for (const category of CATEGORY_ORDER) {
+    buckets.set(category, []);
+  }
+  for (const finding of findings) {
+    buckets.get(finding.category)?.push(finding);
+  }
+
+  return CATEGORY_ORDER.map((category) => {
+    const items = buckets.get(category) ?? [];
+    const counts = summarizeFindingSeverities(items);
+    const multiplier = CATEGORY_MULTIPLIERS[category];
+    const weightedPoints = Math.round(
+      items.reduce(
+        (total, item) => total + SEVERITY_WEIGHTS[item.severity] * multiplier,
+        0,
+      ),
+    );
+    const riskScore = Math.min(100, weightedPoints);
+
+    let status: CategoryScoreStatus = "pass";
+    if (counts.critical > 0 || riskScore >= 40) {
+      status = "fail";
+    } else if (items.length > 0) {
+      status = "warn";
+    }
+
+    return {
+      category,
+      findingCount: items.length,
+      critical: counts.critical,
+      high: counts.high,
+      medium: counts.medium,
+      low: counts.low,
+      weightedPoints,
+      riskScore,
+      status,
+    };
+  });
+}
+
+/**
+ * Compute live Fix-or-Rebuild projection across unresolved (`open` / `acknowledged`) findings.
+ */
+export function computeAuditScoreProjection(
+  findings: readonly Pick<FindingRecord, "category" | "severity" | "status">[],
+): AuditScoreProjection {
+  const activeFindings = findings.filter(
+    (item) => item.status === "open" || item.status === "acknowledged",
+  );
+  const resolvedFindingCount = findings.length - activeFindings.length;
+
+  if (activeFindings.length === 0) {
+    return {
+      activeRiskScore: 0,
+      projectedVerdict: "production_ready",
+      openFindingCount: 0,
+      resolvedFindingCount,
+      verdictRationale:
+        resolvedFindingCount > 0
+          ? [
+              `All ${resolvedFindingCount} reported findings have been marked fixed or false positive.`,
+            ]
+          : ["No security or configuration findings were detected across scanned files."],
+    };
+  }
+
+  const counts = summarizeFindingSeverities(activeFindings);
+  const categories = summarizeFindingsByCategory(activeFindings);
+  const failingCategories = categories.filter((c) => c.findingCount > 0).length;
+
+  const rawWeighted = activeFindings.reduce(
+    (sum, item) =>
+      sum + SEVERITY_WEIGHTS[item.severity] * CATEGORY_MULTIPLIERS[item.category],
+    0,
+  );
+  const hasSevere = counts.critical > 0 || counts.high > 0;
+  const systemicPenalty =
+    failingCategories >= MULTI_DOMAIN_PENALTY_MIN_CATEGORIES && hasSevere
+      ? MULTI_DOMAIN_PENALTY_POINTS
+      : 0;
+
+  const activeRiskScore = Math.min(100, Math.round(rawWeighted + systemicPenalty));
+
+  let projectedVerdict: AuditVerdict = "fix_required";
+  if (
+    activeRiskScore >= REBUILD_RISK_SCORE_THRESHOLD ||
+    counts.critical >= REBUILD_CRITICAL_COUNT_THRESHOLD ||
+    (counts.critical >= 1 && failingCategories >= MULTI_DOMAIN_PENALTY_MIN_CATEGORIES)
+  ) {
+    projectedVerdict = "rebuild_recommended";
+  }
+
+  const verdictRationale: string[] = [
+    `${activeFindings.length} active findings across ${failingCategories} security domains (active risk score ${activeRiskScore}/100).`,
+  ];
+
+  if (counts.critical >= REBUILD_CRITICAL_COUNT_THRESHOLD) {
+    verdictRationale.push(
+      `${counts.critical} critical-severity findings meet or exceed the critical rebuild limit (${REBUILD_CRITICAL_COUNT_THRESHOLD}).`,
+    );
+  } else if (activeRiskScore >= REBUILD_RISK_SCORE_THRESHOLD) {
+    verdictRationale.push(
+      `Weighted risk score (${activeRiskScore}/100) meets or exceeds the rebuild threshold (${REBUILD_RISK_SCORE_THRESHOLD}).`,
+    );
+  } else if (
+    counts.critical >= 1 &&
+    failingCategories >= MULTI_DOMAIN_PENALTY_MIN_CATEGORIES
+  ) {
+    verdictRationale.push(
+      `Critical finding compounded by multi-domain exposure across ${failingCategories} categories triggers rebuild recommendation.`,
+    );
+  } else {
+    verdictRationale.push(
+      "Active risk remains below rebuild thresholds; resolve remaining findings before production deployment.",
+    );
+  }
+
+  const topCategories = categories
+    .filter((cat) => cat.findingCount > 0)
+    .sort(
+      (a, b) =>
+        b.riskScore - a.riskScore ||
+        b.findingCount - a.findingCount ||
+        a.category.localeCompare(b.category),
+    )
+    .slice(0, 2);
+
+  for (const cat of topCategories) {
+    verdictRationale.push(
+      `Elevated risk in ${cat.category} (${cat.riskScore}/100: ${cat.critical} critical, ${cat.high} high, ${cat.medium} medium, ${cat.low} low).`,
+    );
+  }
+
+  return {
+    activeRiskScore,
+    projectedVerdict,
+    openFindingCount: activeFindings.length,
+    resolvedFindingCount,
+    verdictRationale,
+  };
 }
