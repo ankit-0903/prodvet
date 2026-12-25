@@ -56,6 +56,7 @@ class ScanRequest(BaseModel):
     repo: str = Field(..., min_length=1, max_length=100)
     ref: str = Field(default="main", min_length=1, max_length=100)
     github_token: SecretStr | None = Field(default=None, repr=False)
+    include_ai_remediation: bool = True
 
     @field_validator("owner")
     @classmethod
@@ -114,4 +115,6 @@ class ScanResult(BaseModel):
     summary: str = ""
     category_breakdown: list[CategoryScore] = Field(default_factory=list)
     verdict_rationale: list[str] = Field(default_factory=list)
+    ai_remediation_applied: bool = False
+    ai_summary: str | None = None
     findings: list[FindingCreate] = Field(default_factory=list)

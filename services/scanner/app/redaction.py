@@ -111,16 +111,26 @@ def redact_secret(
     return f"{cleaned[:prefix]}••••{cleaned[-suffix:]}"
 
 
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_PEM_PRIVATE_KEY_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    re.IGNORECASE,
+)
+_PEM_MARKER_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", re.IGNORECASE)
+
+
 def redact_line_snippet(
     line: str,
     secrets: Iterable[str] = (),
     *,
     max_length: int = 240,
+    full_mask: bool = False,
 ) -> str:
     """Redact all provided secret substrings from a source line and bound its length."""
     masked = line.strip()
     for secret in sorted({s for s in secrets if s}, key=len, reverse=True):
-        masked = masked.replace(secret, redact_secret(secret))
+        replacement = "[REDACTED]" if full_mask else redact_secret(secret)
+        masked = masked.replace(secret, replacement)
 
     if len(masked) > max_length:
         masked = f"{masked[: max_length - 3]}..."
@@ -204,6 +214,7 @@ def sanitize_evidence_line(
     extra_secrets: Iterable[str] = (),
     *,
     max_length: int = 240,
+    full_mask: bool = False,
 ) -> str:
     """Detect common credentials/URI passwords in an evidence line and redact before truncating."""
     discovered: list[str] = list(extra_secrets)
@@ -211,4 +222,66 @@ def sanitize_evidence_line(
         for match in pattern.finditer(line):
             discovered.append(match.group(1))
     discovered.extend(_extract_generic_assigned_secrets(line))
-    return redact_line_snippet(line, discovered, max_length=max_length)
+    return redact_line_snippet(
+        line,
+        discovered,
+        max_length=max_length,
+        full_mask=full_mask,
+    )
+
+
+def sanitize_prompt_text(
+    text: str,
+    extra_secrets: Iterable[str] = (),
+    *,
+    max_length: int = 2000,
+) -> str:
+    """Scrub multi-line prompt content for secrets, PEM private keys, URIs, and emails."""
+    if not text:
+        return ""
+
+    extras = [s for s in extra_secrets if s]
+    scrubbed = _PEM_PRIVATE_KEY_BLOCK_RE.sub("[REDACTED PRIVATE KEY BLOCK]", text)
+
+    sanitized_lines: list[str] = []
+    for raw_line in scrubbed.splitlines():
+        if _PEM_MARKER_RE.search(raw_line):
+            sanitized_lines.append("[REDACTED PRIVATE KEY LINE]")
+            continue
+        clean_line = sanitize_evidence_line(
+            raw_line,
+            extras,
+            max_length=max_length,
+            full_mask=True,
+        )
+        clean_line = _EMAIL_RE.sub("[REDACTED EMAIL]", clean_line)
+        sanitized_lines.append(clean_line)
+
+    combined = "\n".join(sanitized_lines).strip()
+    if len(combined) > max_length:
+        return f"{combined[: max_length - 3]}..."
+    return combined
+
+
+def contains_unredacted_secret(text: str) -> bool:
+    """Return True if outbound prompt text still contains a recognizable secret pattern."""
+    if not text:
+        return False
+    if _PEM_MARKER_RE.search(text) or _COMMON_SECRET_TOKEN_RE.search(text):
+        return True
+
+    for match in _EMBEDDED_URI_PASS_RE.finditer(text):
+        password = match.group(1)
+        if (
+            password != "[REDACTED]"
+            and "••••" not in password
+            and not is_placeholder_value(password)
+        ):
+            return True
+
+    for match in _INLINE_AUTH_RE.finditer(text):
+        token = match.group(1)
+        if token != "[REDACTED]" and "••••" not in token and not is_placeholder_value(token):
+            return True
+
+    return False
