@@ -302,8 +302,13 @@ export function createAuditsRouter(env: Env, deps: AuditsRouterDeps = {}): Route
         req.user!.id,
       );
       const breakdown = summarizeFindingSeverities(findings);
-      const categoryBreakdown = summarizeFindingsByCategory(findings);
-      const scoreProjection = computeAuditScoreProjection(findings);
+      const isScoredStatus = auditRun.status === "completed";
+      const categoryBreakdown = isScoredStatus
+        ? summarizeFindingsByCategory(findings)
+        : null;
+      const scoreProjection = isScoredStatus
+        ? computeAuditScoreProjection(findings)
+        : null;
 
       res.status(200).json({
         auditRun,

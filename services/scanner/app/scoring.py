@@ -19,19 +19,24 @@ SEVERITY_WEIGHTS: dict[Severity, int] = {
     "low": 3,
 }
 
-CATEGORY_MULTIPLIERS: dict[Category, float] = {
-    "secrets": 1.35,
-    "auth": 1.25,
-    "database": 1.25,
-    "architecture": 1.10,
-    "config": 1.00,
-    "dependencies": 0.90,
+CATEGORY_MULTIPLIER_BPS: dict[Category, int] = {
+    "secrets": 135,
+    "auth": 125,
+    "database": 125,
+    "architecture": 110,
+    "config": 100,
+    "dependencies": 90,
 }
 
 REBUILD_RISK_SCORE_THRESHOLD = 60
 REBUILD_CRITICAL_COUNT_THRESHOLD = 2
 MULTI_DOMAIN_PENALTY_MIN_CATEGORIES = 3
 MULTI_DOMAIN_PENALTY_POINTS = 10
+
+
+def _round_half_up_hundredths(scaled_points: int) -> int:
+    """Round exact integer hundredths half-up to match API integer scoring."""
+    return (scaled_points + 50) // 100
 
 
 @dataclass(frozen=True)
@@ -54,8 +59,10 @@ def _compute_category_scores(findings: list[FindingCreate]) -> list[CategoryScor
     for category in CATEGORY_ORDER:
         items = by_category[category]
         counts = Counter(item.severity for item in items)
-        multiplier = CATEGORY_MULTIPLIERS[category]
-        weighted_points = round(sum(SEVERITY_WEIGHTS[item.severity] * multiplier for item in items))
+        multiplier_bps = CATEGORY_MULTIPLIER_BPS[category]
+        weighted_points = _round_half_up_hundredths(
+            sum(SEVERITY_WEIGHTS[item.severity] * multiplier_bps for item in items)
+        )
         cat_risk = min(100, weighted_points)
 
         if counts["critical"] > 0 or cat_risk >= 40:
@@ -98,8 +105,9 @@ def evaluate_scan_score(findings: list[FindingCreate], files_scanned: int) -> Sc
 
     counts = Counter(item.severity for item in findings)
     failing_categories = sum(1 for item in category_breakdown if item.finding_count > 0)
-    raw_weighted = sum(
-        SEVERITY_WEIGHTS[item.severity] * CATEGORY_MULTIPLIERS[item.category] for item in findings
+    raw_scaled = sum(
+        SEVERITY_WEIGHTS[item.severity] * CATEGORY_MULTIPLIER_BPS[item.category]
+        for item in findings
     )
 
     has_severe = counts["critical"] > 0 or counts["high"] > 0
@@ -108,7 +116,7 @@ def evaluate_scan_score(findings: list[FindingCreate], files_scanned: int) -> Sc
         if failing_categories >= MULTI_DOMAIN_PENALTY_MIN_CATEGORIES and has_severe
         else 0
     )
-    risk_score = min(100, round(raw_weighted + systemic_penalty))
+    risk_score = min(100, _round_half_up_hundredths(raw_scaled + systemic_penalty * 100))
 
     if (
         risk_score >= REBUILD_RISK_SCORE_THRESHOLD

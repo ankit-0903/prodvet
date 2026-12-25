@@ -258,14 +258,18 @@ const SEVERITY_WEIGHTS: Record<FindingSeverity, number> = {
   low: 3,
 };
 
-const CATEGORY_MULTIPLIERS: Record<FindingCategory, number> = {
-  secrets: 1.35,
-  auth: 1.25,
-  database: 1.25,
-  architecture: 1.1,
-  config: 1.0,
-  dependencies: 0.9,
+const CATEGORY_MULTIPLIER_BPS: Record<FindingCategory, number> = {
+  secrets: 135,
+  auth: 125,
+  database: 125,
+  architecture: 110,
+  config: 100,
+  dependencies: 90,
 };
+
+function roundHalfUpHundredths(scaledPoints: number): number {
+  return Math.floor((scaledPoints + 50) / 100);
+}
 
 const REBUILD_RISK_SCORE_THRESHOLD = 60;
 const REBUILD_CRITICAL_COUNT_THRESHOLD = 2;
@@ -292,10 +296,10 @@ export function summarizeFindingsByCategory(
   return CATEGORY_ORDER.map((category) => {
     const items = buckets.get(category) ?? [];
     const counts = summarizeFindingSeverities(items);
-    const multiplier = CATEGORY_MULTIPLIERS[category];
-    const weightedPoints = Math.round(
+    const multiplierBps = CATEGORY_MULTIPLIER_BPS[category];
+    const weightedPoints = roundHalfUpHundredths(
       items.reduce(
-        (total, item) => total + SEVERITY_WEIGHTS[item.severity] * multiplier,
+        (total, item) => total + SEVERITY_WEIGHTS[item.severity] * multiplierBps,
         0,
       ),
     );
@@ -352,9 +356,9 @@ export function computeAuditScoreProjection(
   const categories = summarizeFindingsByCategory(activeFindings);
   const failingCategories = categories.filter((c) => c.findingCount > 0).length;
 
-  const rawWeighted = activeFindings.reduce(
+  const rawScaled = activeFindings.reduce(
     (sum, item) =>
-      sum + SEVERITY_WEIGHTS[item.severity] * CATEGORY_MULTIPLIERS[item.category],
+      sum + SEVERITY_WEIGHTS[item.severity] * CATEGORY_MULTIPLIER_BPS[item.category],
     0,
   );
   const hasSevere = counts.critical > 0 || counts.high > 0;
@@ -363,7 +367,10 @@ export function computeAuditScoreProjection(
       ? MULTI_DOMAIN_PENALTY_POINTS
       : 0;
 
-  const activeRiskScore = Math.min(100, Math.round(rawWeighted + systemicPenalty));
+  const activeRiskScore = Math.min(
+    100,
+    roundHalfUpHundredths(rawScaled + systemicPenalty * 100),
+  );
 
   let projectedVerdict: AuditVerdict = "fix_required";
   if (
