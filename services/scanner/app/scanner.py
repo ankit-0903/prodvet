@@ -15,6 +15,7 @@ from app.fetcher import (
     DEFAULT_TIMEOUT_SECONDS,
     temporary_repo_checkout,
 )
+from app.remediation import RemediationConfig, enrich_scan_with_remediation
 from app.schemas import FindingCreate, ScanRequest, ScanResult, Verdict
 from app.scoring import evaluate_scan_score
 from app.walker import DEFAULT_MAX_SCAN_FILE_BYTES, walk_source_files
@@ -84,6 +85,8 @@ def scan_github_repository(
     max_file_bytes: int = DEFAULT_MAX_SCAN_FILE_BYTES,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     client: httpx.Client | None = None,
+    llm_client: httpx.Client | None = None,
+    remediation_config: RemediationConfig | None = None,
 ) -> ScanResult:
     """Fetch a GitHub tarball into an isolated temp directory and run deterministic analyzers."""
     token_value = request.github_token.get_secret_value() if request.github_token else None
@@ -97,10 +100,20 @@ def scan_github_repository(
         timeout_seconds=timeout_seconds,
         client=client,
     ) as checkout_dir:
-        return scan_directory(
+        result = scan_directory(
             checkout_dir,
             owner=request.owner,
             repo=request.repo,
             ref=request.ref,
             max_file_bytes=max_file_bytes,
         )
+
+    if not request.include_ai_remediation:
+        return result
+
+    return enrich_scan_with_remediation(
+        result,
+        config=remediation_config,
+        extra_secrets=[token_value] if token_value else (),
+        client=llm_client,
+    )
