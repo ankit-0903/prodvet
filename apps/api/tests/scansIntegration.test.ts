@@ -652,6 +652,13 @@ describe("Issue #29 scan submission, worker lifecycle, and persistence integrati
       low: 1,
       total: 4,
     });
+    expect(scanGet.body.categoryBreakdown).toHaveLength(6);
+    expect(scanGet.body.scoreProjection).toMatchObject({
+      activeRiskScore: 70,
+      projectedVerdict: "rebuild_recommended",
+      openFindingCount: 4,
+      resolvedFindingCount: 0,
+    });
     expect(
       (scanGet.body.findings as Array<{ severity: string }>).map((f) => f.severity),
     ).toEqual(["critical", "high", "medium", "low"]);

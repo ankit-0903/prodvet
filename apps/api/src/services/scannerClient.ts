@@ -1,17 +1,22 @@
 import { z } from "zod";
 import type { AuditVerdict } from "../repositories/auditRunsRepo.js";
-import type { CreateFindingInput } from "../repositories/findingsRepo.js";
+import type {
+  CategoryScoreRecord,
+  CreateFindingInput,
+} from "../repositories/findingsRepo.js";
+
+const categoryEnumSchema = z.enum([
+  "secrets",
+  "auth",
+  "database",
+  "config",
+  "dependencies",
+  "architecture",
+]);
 
 const scannerFindingSchema = z.object({
   rule_id: z.string().min(1).max(64),
-  category: z.enum([
-    "secrets",
-    "auth",
-    "database",
-    "config",
-    "dependencies",
-    "architecture",
-  ]),
+  category: categoryEnumSchema,
   severity: z.enum(["critical", "high", "medium", "low"]),
   title: z.string().min(1).max(200),
   description: z.string().min(1),
@@ -19,6 +24,18 @@ const scannerFindingSchema = z.object({
   line_number: z.number().int().min(1).nullable().optional(),
   evidence_redacted: z.string().max(1000).nullable().optional(),
   remediation: z.string().min(1),
+});
+
+const scannerCategoryScoreSchema = z.object({
+  category: categoryEnumSchema,
+  finding_count: z.number().int().min(0),
+  critical: z.number().int().min(0),
+  high: z.number().int().min(0),
+  medium: z.number().int().min(0),
+  low: z.number().int().min(0),
+  weighted_points: z.number().int().min(0),
+  risk_score: z.number().int().min(0).max(100),
+  status: z.enum(["pass", "warn", "fail"]),
 });
 
 const scannerResultSchema = z.object({
@@ -30,6 +47,8 @@ const scannerResultSchema = z.object({
   risk_score: z.number().int().min(0).max(100),
   verdict: z.enum(["production_ready", "fix_required", "rebuild_recommended"]),
   summary: z.string(),
+  category_breakdown: z.array(scannerCategoryScoreSchema).optional().default([]),
+  verdict_rationale: z.array(z.string()).optional().default([]),
   findings: z.array(scannerFindingSchema),
 });
 
@@ -49,6 +68,8 @@ export interface ScanRepositoryOutput {
   riskScore: number;
   verdict: AuditVerdict;
   summary: string;
+  categoryBreakdown?: CategoryScoreRecord[];
+  verdictRationale?: string[];
   findings: CreateFindingInput[];
 }
 
@@ -186,6 +207,18 @@ export class HttpScannerClient implements ScannerClient {
       riskScore: parsed.data.risk_score,
       verdict: parsed.data.verdict,
       summary: parsed.data.summary,
+      categoryBreakdown: parsed.data.category_breakdown.map((entry) => ({
+        category: entry.category,
+        findingCount: entry.finding_count,
+        critical: entry.critical,
+        high: entry.high,
+        medium: entry.medium,
+        low: entry.low,
+        weightedPoints: entry.weighted_points,
+        riskScore: entry.risk_score,
+        status: entry.status,
+      })),
+      verdictRationale: parsed.data.verdict_rationale,
       findings: parsed.data.findings.map((finding) => ({
         ruleId: finding.rule_id,
         category: finding.category,

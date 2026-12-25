@@ -16,7 +16,9 @@ import {
   markAuditRunFailed,
 } from "../repositories/auditRunsRepo.js";
 import {
+  computeAuditScoreProjection,
   listFindingsByAuditRunForUser,
+  summarizeFindingsByCategory,
   summarizeFindingSeverities,
   updateFindingStatusForUser,
 } from "../repositories/findingsRepo.js";
@@ -300,8 +302,21 @@ export function createAuditsRouter(env: Env, deps: AuditsRouterDeps = {}): Route
         req.user!.id,
       );
       const breakdown = summarizeFindingSeverities(findings);
+      const isScoredStatus = auditRun.status === "completed";
+      const categoryBreakdown = isScoredStatus
+        ? summarizeFindingsByCategory(findings)
+        : null;
+      const scoreProjection = isScoredStatus
+        ? computeAuditScoreProjection(findings)
+        : null;
 
-      res.status(200).json({ auditRun, findings, breakdown });
+      res.status(200).json({
+        auditRun,
+        findings,
+        breakdown,
+        categoryBreakdown,
+        scoreProjection,
+      });
     } catch (err) {
       if (isInvalidUuidDatabaseError(err)) {
         sendInvalidId(res);

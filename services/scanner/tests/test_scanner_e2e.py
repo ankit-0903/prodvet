@@ -108,6 +108,8 @@ def test_post_scan_endpoint_runs_end_to_end_tarball_pipeline(tmp_path: Path) -> 
         assert clean_data["verdict"] == "production_ready"
         assert clean_data["risk_score"] == 0
         assert clean_data["findings"] == []
+        assert len(clean_data["category_breakdown"]) == 6
+        assert len(clean_data["verdict_rationale"]) >= 1
 
         vuln_resp = client.post(
             "/scan",
@@ -127,6 +129,8 @@ def test_post_scan_endpoint_runs_end_to_end_tarball_pipeline(tmp_path: Path) -> 
             "config",
             "dependencies",
         }
+        assert len(vuln_data["category_breakdown"]) == 6
+        assert len(vuln_data["verdict_rationale"]) >= 2
         assert caller_token not in vuln_resp.text
         assert "VulnFixturePass99!" not in vuln_resp.text
     finally:

@@ -1,4 +1,3 @@
-from collections import Counter
 from pathlib import Path
 
 import httpx
@@ -16,15 +15,9 @@ from app.fetcher import (
     DEFAULT_TIMEOUT_SECONDS,
     temporary_repo_checkout,
 )
-from app.schemas import FindingCreate, ScanRequest, ScanResult, Severity, Verdict
+from app.schemas import FindingCreate, ScanRequest, ScanResult, Verdict
+from app.scoring import evaluate_scan_score
 from app.walker import DEFAULT_MAX_SCAN_FILE_BYTES, walk_source_files
-
-_SEVERITY_WEIGHTS: dict[Severity, int] = {
-    "critical": 25,
-    "high": 15,
-    "medium": 7,
-    "low": 3,
-}
 
 
 def compute_risk_summary(
@@ -32,28 +25,8 @@ def compute_risk_summary(
     files_scanned: int,
 ) -> tuple[int, Verdict, str]:
     """Compute bounded risk score (0-100), verdict, and human-readable scan summary."""
-    if not findings:
-        return (
-            0,
-            "production_ready",
-            f"Scanned {files_scanned} files with 0 security findings.",
-        )
-
-    counts = Counter(item.severity for item in findings)
-    raw_score = sum(_SEVERITY_WEIGHTS[item.severity] for item in findings)
-    risk_score = min(100, raw_score)
-
-    if risk_score >= 60 or counts["critical"] >= 2:
-        verdict: Verdict = "rebuild_recommended"
-    else:
-        verdict = "fix_required"
-
-    summary = (
-        f"Scanned {files_scanned} files: {len(findings)} findings "
-        f"({counts['critical']} critical, {counts['high']} high, "
-        f"{counts['medium']} medium, {counts['low']} low)."
-    )
-    return risk_score, verdict, summary
+    evaluation = evaluate_scan_score(findings, files_scanned)
+    return evaluation.risk_score, evaluation.verdict, evaluation.summary
 
 
 def scan_directory(
@@ -86,7 +59,7 @@ def scan_directory(
         deduped.append(finding)
 
     deduped.sort(key=lambda item: (item.file_path, item.line_number or 0, item.rule_id))
-    risk_score, verdict, summary = compute_risk_summary(deduped, len(scanned_files))
+    evaluation = evaluate_scan_score(deduped, len(scanned_files))
 
     return ScanResult(
         owner=owner,
@@ -94,9 +67,11 @@ def scan_directory(
         ref=ref,
         commit_sha=commit_sha,
         files_scanned=len(scanned_files),
-        risk_score=risk_score,
-        verdict=verdict,
-        summary=summary,
+        risk_score=evaluation.risk_score,
+        verdict=evaluation.verdict,
+        summary=evaluation.summary,
+        category_breakdown=evaluation.category_breakdown,
+        verdict_rationale=evaluation.verdict_rationale,
         findings=deduped,
     )
 

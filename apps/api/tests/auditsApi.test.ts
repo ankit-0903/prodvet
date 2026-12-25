@@ -380,6 +380,13 @@ describe("Audits API routes", () => {
       },
     ]);
 
+    const queuedDetailRes = await request(app)
+      .get(`/api/scans/${triggerRes.body.auditRun.id}`)
+      .set("Cookie", sessionCookie);
+    expect(queuedDetailRes.status).toBe(200);
+    expect(queuedDetailRes.body.categoryBreakdown).toBeNull();
+    expect(queuedDetailRes.body.scoreProjection).toBeNull();
+
     const listRes = await request(app)
       .get("/api/repositories/repo-user-a/audits")
       .set("Cookie", sessionCookie);
@@ -479,5 +486,12 @@ describe("Audits API routes", () => {
     expect(queueFailRes.status).toBe(503);
     expect(auditRuns[0]?.status).toBe("failed");
     expect(auditRuns[0]?.summary).toBe("Redis ECONNREFUSED");
+
+    const failedDetailRes = await request(app)
+      .get(`/api/scans/${auditRuns[0]?.id}`)
+      .set("Cookie", sessionCookie);
+    expect(failedDetailRes.status).toBe(200);
+    expect(failedDetailRes.body.categoryBreakdown).toBeNull();
+    expect(failedDetailRes.body.scoreProjection).toBeNull();
   });
 });
