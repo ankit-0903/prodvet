@@ -84,3 +84,18 @@ def test_two_criticals_trigger_rebuild_and_clamps_score_at_100() -> None:
     by_cat = {item.category: item for item in evaluation.category_breakdown}
     assert by_cat["database"].risk_score == 100
     assert by_cat["database"].status == "fail"
+
+
+def test_half_point_totals_use_consistent_half_up_rounding() -> None:
+    # 2 critical database findings: 2 * 25 * 1.25 = 62.5 -> rounds half-up to 63
+    findings = [
+        _make_finding(rule_id="SQL_1", category="database", severity="critical", line_number=10),
+        _make_finding(rule_id="SQL_2", category="database", severity="critical", line_number=20),
+    ]
+    evaluation = evaluate_scan_score(findings, files_scanned=8)
+
+    assert evaluation.risk_score == 63
+    assert evaluation.verdict == "rebuild_recommended"
+    by_cat = {item.category: item for item in evaluation.category_breakdown}
+    assert by_cat["database"].weighted_points == 63
+    assert by_cat["database"].risk_score == 63

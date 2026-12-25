@@ -392,6 +392,29 @@ describe("auditRunsRepo and findingsRepo", () => {
       openFindingCount: 0,
       resolvedFindingCount: 1,
     });
+
+    // 2 critical database findings: 2 * 25 * 1.25 = 62.5 -> rounds half-up to 63 (matches scanner)
+    const twoCriticalDb = [
+      {
+        category: "database" as const,
+        severity: "critical" as const,
+        status: "open" as const,
+      },
+      {
+        category: "database" as const,
+        severity: "critical" as const,
+        status: "open" as const,
+      },
+    ];
+    expect(summarizeFindingsByCategory(twoCriticalDb)[2]).toMatchObject({
+      category: "database",
+      weightedPoints: 63,
+      riskScore: 63,
+    });
+    expect(computeAuditScoreProjection(twoCriticalDb)).toMatchObject({
+      activeRiskScore: 63,
+      projectedVerdict: "rebuild_recommended",
+    });
   });
 });
 
