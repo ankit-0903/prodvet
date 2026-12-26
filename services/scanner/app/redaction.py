@@ -163,7 +163,17 @@ _GENERIC_SECRET_KEY_RE = re.compile(
 )
 
 
-def _extract_generic_assigned_secrets(line: str) -> list[str]:
+def _is_redacted_marker(value: str) -> bool:
+    return (
+        value.startswith("[REDACTED") or "••••" in value or "\\u2022\\u2022\\u2022\\u2022" in value
+    )
+
+
+def _extract_generic_assigned_secrets(
+    line: str,
+    *,
+    allow_dotted: bool = False,
+) -> list[str]:
     if "=" not in line and ":" not in line:
         return []
     found: list[str] = []
@@ -172,7 +182,7 @@ def _extract_generic_assigned_secrets(line: str) -> list[str]:
         if not key_name or not _GENERIC_SECRET_KEY_RE.search(key_name):
             continue
         rhs = line[match.end() :].lstrip()
-        if not rhs:
+        if not rhs or _is_redacted_marker(rhs):
             continue
         if rhs[0] in {'"', "'", "`"}:
             quote = rhs[0]
@@ -189,7 +199,7 @@ def _extract_generic_assigned_secrets(line: str) -> list[str]:
                 elif ch == quote:
                     raw_span = rhs[1:idx]
                     val = "".join(chars).strip()
-                    if val and not is_placeholder_value(val):
+                    if val and not _is_redacted_marker(val) and not is_placeholder_value(val):
                         found.extend([raw_span, val])
                     break
                 else:
@@ -197,15 +207,17 @@ def _extract_generic_assigned_secrets(line: str) -> list[str]:
                 idx += 1
         else:
             tok = re.split(r"[\s,;}\]]+", rhs, maxsplit=1)[0]
+            cleaned_tok = tok.strip("\"'\\")
             if (
-                tok
-                and not is_placeholder_value(tok)
-                and tok.lower() not in {"true", "false"}
-                and "." not in tok
-                and "(" not in tok
-                and not tok.startswith("$")
+                cleaned_tok
+                and not _is_redacted_marker(cleaned_tok)
+                and not is_placeholder_value(cleaned_tok)
+                and cleaned_tok.lower() not in {"true", "false"}
+                and (allow_dotted or "." not in cleaned_tok)
+                and "(" not in cleaned_tok
+                and not cleaned_tok.startswith("$")
             ):
-                found.append(tok)
+                found.append(cleaned_tok)
     return found
 
 
@@ -215,13 +227,14 @@ def sanitize_evidence_line(
     *,
     max_length: int = 240,
     full_mask: bool = False,
+    allow_dotted: bool = False,
 ) -> str:
     """Detect common credentials/URI passwords in an evidence line and redact before truncating."""
     discovered: list[str] = list(extra_secrets)
     for pattern in (_EMBEDDED_URI_PASS_RE, _INLINE_AUTH_RE, _COMMON_SECRET_TOKEN_RE):
         for match in pattern.finditer(line):
             discovered.append(match.group(1))
-    discovered.extend(_extract_generic_assigned_secrets(line))
+    discovered.extend(_extract_generic_assigned_secrets(line, allow_dotted=allow_dotted))
     return redact_line_snippet(
         line,
         discovered,
@@ -253,6 +266,7 @@ def sanitize_prompt_text(
             extras,
             max_length=max_length,
             full_mask=True,
+            allow_dotted=True,
         )
         clean_line = _EMAIL_RE.sub("[REDACTED EMAIL]", clean_line)
         sanitized_lines.append(clean_line)
@@ -282,6 +296,10 @@ def contains_unredacted_secret(text: str) -> bool:
     for match in _INLINE_AUTH_RE.finditer(text):
         token = match.group(1)
         if token != "[REDACTED]" and "••••" not in token and not is_placeholder_value(token):
+            return True
+
+    for raw_line in text.splitlines():
+        if _extract_generic_assigned_secrets(raw_line, allow_dotted=True):
             return True
 
     return False

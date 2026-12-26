@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from urllib.parse import urlparse
@@ -16,6 +17,9 @@ DEFAULT_LLM_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_LLM_MODEL = "gpt-4o-mini"
 DEFAULT_LLM_TIMEOUT_SECONDS = 15.0
 DEFAULT_MAX_AI_FINDINGS = 5
+MAX_LLM_RESPONSE_BYTES = 262_144
+
+_TRUTHY_TOGGLE_VALUES = {"1", "true", "yes", "on"}
 
 _SEVERITY_PRIORITY: dict[Severity, int] = {
     "critical": 0,
@@ -27,6 +31,10 @@ _SEVERITY_PRIORITY: dict[Severity, int] = {
 
 class UnsafePromptError(ValueError):
     """Raised when an outgoing LLM prompt still contains unredacted secrets."""
+
+
+class RemediationTimeoutError(TimeoutError):
+    """Raised when the LLM remediation request exceeds the total wall-clock deadline."""
 
 
 @dataclass(frozen=True)
@@ -42,10 +50,14 @@ class RemediationConfig:
 
 
 def _is_allowed_llm_url(raw_url: str) -> bool:
-    parsed = urlparse(raw_url)
+    try:
+        parsed = urlparse(raw_url)
+        host = (parsed.hostname or "").lower()
+    except ValueError:
+        return False
+
     if parsed.username or parsed.password:
         return False
-    host = (parsed.hostname or "").lower()
     if parsed.scheme == "https" and bool(host):
         return True
     return parsed.scheme == "http" and host in {"localhost", "127.0.0.1", "::1"}
@@ -56,11 +68,19 @@ def load_remediation_config(env: Mapping[str, str] | None = None) -> Remediation
     source = os.environ if env is None else env
     api_key = (source.get("LLM_API_KEY") or source.get("OPENAI_API_KEY") or "").strip()
     toggle = source.get("ENABLE_LLM_REMEDIATION", "").strip().lower()
-    explicitly_disabled = toggle in {"0", "false", "no", "off"}
+    explicitly_enabled = toggle in _TRUTHY_TOGGLE_VALUES
 
-    raw_base_url = (source.get("LLM_BASE_URL") or DEFAULT_LLM_BASE_URL).strip().rstrip("/")
-    if not _is_allowed_llm_url(raw_base_url):
-        raw_base_url = DEFAULT_LLM_BASE_URL
+    configured_base_url = source.get("LLM_BASE_URL", "").strip().rstrip("/")
+    if not configured_base_url:
+        base_url = DEFAULT_LLM_BASE_URL
+        base_url_valid = True
+    elif _is_allowed_llm_url(configured_base_url):
+        base_url = configured_base_url
+        base_url_valid = True
+    else:
+        # Never redirect an explicitly configured custom URL/key to api.openai.com.
+        base_url = ""
+        base_url_valid = False
 
     model = (source.get("LLM_MODEL") or DEFAULT_LLM_MODEL).strip() or DEFAULT_LLM_MODEL
 
@@ -75,9 +95,9 @@ def load_remediation_config(env: Mapping[str, str] | None = None) -> Remediation
             pass
 
     return RemediationConfig(
-        enabled=bool(api_key) and not explicitly_disabled,
+        enabled=bool(api_key) and explicitly_enabled and base_url_valid,
         api_key=api_key,
-        base_url=raw_base_url,
+        base_url=base_url,
         model=model,
         timeout_seconds=timeout_seconds,
     )
@@ -150,12 +170,25 @@ def build_sanitized_remediation_messages(
         },
     }
 
+    for item in finding_payloads:
+        for field_key in (
+            "title",
+            "description",
+            "file_path",
+            "evidence_redacted",
+            "baseline_remediation",
+        ):
+            if contains_unredacted_secret(str(item[field_key])):
+                raise UnsafePromptError(
+                    "Aborted LLM remediation call: finding field failed secret redaction check"
+                )
+
     system_content = (
         "You are an application security engineer reviewing sanitized static-analysis "
         "findings for a web application. Respond strictly in JSON matching output_schema. "
         "Never include real secrets or credentials."
     )
-    user_content = json.dumps(user_payload, ensure_ascii=True)
+    user_content = json.dumps(user_payload, ensure_ascii=False)
 
     if contains_unredacted_secret(user_content):
         raise UnsafePromptError(
@@ -167,6 +200,42 @@ def build_sanitized_remediation_messages(
         {"role": "user", "content": user_content},
     ]
     return messages, selected_indices
+
+
+def _post_with_total_deadline(
+    client: httpx.Client,
+    endpoint: str,
+    *,
+    headers: dict[str, str],
+    request_body: dict[str, object],
+    timeout_seconds: float,
+) -> dict[str, object]:
+    deadline = time.monotonic() + max(0.01, timeout_seconds)
+    chunks: list[bytes] = []
+    total_bytes = 0
+
+    with client.stream(
+        "POST",
+        endpoint,
+        headers=headers,
+        json=request_body,
+        timeout=httpx.Timeout(timeout_seconds),
+    ) as response:
+        if time.monotonic() > deadline:
+            raise RemediationTimeoutError("LLM remediation exceeded configured total deadline")
+        response.raise_for_status()
+        for chunk in response.iter_bytes():
+            if time.monotonic() > deadline:
+                raise RemediationTimeoutError("LLM remediation exceeded configured total deadline")
+            total_bytes += len(chunk)
+            if total_bytes > MAX_LLM_RESPONSE_BYTES:
+                raise ValueError("LLM remediation response exceeded maximum allowed size")
+            chunks.append(chunk)
+
+    payload = json.loads(b"".join(chunks).decode("utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("LLM remediation returned non-object JSON payload")
+    return payload
 
 
 def _strip_json_fences(raw_text: str) -> str:
@@ -190,7 +259,7 @@ def enrich_scan_with_remediation(
 ) -> ScanResult:
     """Optionally enrich a ScanResult via an OpenAI-compatible LLM with strict redaction."""
     cfg = config or load_remediation_config()
-    if not cfg.enabled or not scan_result.findings:
+    if not cfg.enabled or not cfg.base_url or not scan_result.findings:
         return scan_result
 
     scrub_secrets = [s for s in (*extra_secrets, cfg.api_key) if s]
@@ -201,8 +270,8 @@ def enrich_scan_with_remediation(
             max_findings=cfg.max_findings,
             extra_secrets=scrub_secrets,
         )
-    except UnsafePromptError as exc:
-        logger.warning("Skipping AI remediation: %s", exc)
+    except UnsafePromptError:
+        logger.warning("Skipping AI remediation because prompt failed secret redaction guard")
         return scan_result
 
     endpoint = f"{cfg.base_url.rstrip('/')}/chat/completions"
@@ -210,7 +279,7 @@ def enrich_scan_with_remediation(
         "Authorization": f"Bearer {cfg.api_key}",
         "Content-Type": "application/json",
     }
-    request_body = {
+    request_body: dict[str, object] = {
         "model": cfg.model,
         "temperature": 0.1,
         "response_format": {"type": "json_object"},
@@ -219,20 +288,33 @@ def enrich_scan_with_remediation(
 
     try:
         if client is not None:
-            response = client.post(
+            payload = _post_with_total_deadline(
+                client,
                 endpoint,
                 headers=headers,
-                json=request_body,
-                timeout=cfg.timeout_seconds,
+                request_body=request_body,
+                timeout_seconds=cfg.timeout_seconds,
             )
         else:
             with httpx.Client(timeout=cfg.timeout_seconds) as owned_client:
-                response = owned_client.post(endpoint, headers=headers, json=request_body)
-        response.raise_for_status()
-        payload = response.json()
-    except (httpx.HTTPError, ValueError) as exc:
-        safe_msg = sanitize_prompt_text(str(exc), scrub_secrets, max_length=240)
-        logger.warning("LLM remediation request degraded safely: %s", safe_msg)
+                payload = _post_with_total_deadline(
+                    owned_client,
+                    endpoint,
+                    headers=headers,
+                    request_body=request_body,
+                    timeout_seconds=cfg.timeout_seconds,
+                )
+    except (httpx.HTTPError, RemediationTimeoutError, UnicodeDecodeError, ValueError) as exc:
+        status_code = (
+            exc.response.status_code
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None
+            else None
+        )
+        logger.warning(
+            "LLM remediation request degraded safely (error_type=%s, status_code=%s)",
+            type(exc).__name__,
+            status_code,
+        )
         return scan_result
 
     try:
