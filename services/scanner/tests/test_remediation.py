@@ -1,6 +1,7 @@
 import io
 import json
 import tarfile
+import time
 from pathlib import Path
 
 import httpx
@@ -90,6 +91,7 @@ def test_prompt_sanitizer_scrubs_secrets_pem_uris_and_emails() -> None:
         "DB=postgresql://admin:RealPassword123@db.internal:5432/prod\n"
         "Authorization: Bearer abcdef1234567890Secret\n"
         "OPENAI_KEY=sk-proj-RealKeyMaterial1234567890\n"
+        'requests.get("https://service.invalid", verify=False) # PASSWORD=Fleet.prod.42\n'
         "-----BEGIN PRIVATE KEY-----\nMIIBVQIBADANBgkqhkiG9w\n-----END PRIVATE KEY-----"
     )
     sanitized = sanitize_prompt_text(raw)
@@ -99,31 +101,57 @@ def test_prompt_sanitizer_scrubs_secrets_pem_uris_and_emails() -> None:
     assert "RealPassword123" not in sanitized
     assert "abcdef1234567890Secret" not in sanitized
     assert "sk-proj-RealKeyMaterial1234567890" not in sanitized
+    assert "Fleet.prod.42" not in sanitized
+    assert "PASSWORD=[REDACTED]" in sanitized
     assert "MIIBVQIBADANBgkqhkiG9w" not in sanitized
     assert "[REDACTED PRIVATE KEY BLOCK]" in sanitized
     assert not contains_unredacted_secret(sanitized)
 
     assert contains_unredacted_secret("postgresql://u:RealPassword123@localhost/app")
+    assert contains_unredacted_secret("PASSWORD=Fleet.prod.42")
     assert not contains_unredacted_secret("postgresql://u:[REDACTED]@localhost/app")
+    assert not contains_unredacted_secret("PASSWORD=[REDACTED]")
 
 
-def test_load_remediation_config_defaults_disabled_without_key() -> None:
+def test_load_remediation_config_requires_explicit_enable_and_safe_url() -> None:
     cfg = load_remediation_config({})
     assert cfg.enabled is False
+
+    # Key present, toggle unset -> cleanly disabled
+    unset_toggle_cfg = load_remediation_config({"OPENAI_API_KEY": "sk-test-12345678901234567890"})
+    assert unset_toggle_cfg.enabled is False
 
     disabled_cfg = load_remediation_config(
         {"OPENAI_API_KEY": "sk-test-12345678901234567890", "ENABLE_LLM_REMEDIATION": "false"}
     )
     assert disabled_cfg.enabled is False
 
+    enabled_cfg = load_remediation_config(
+        {"OPENAI_API_KEY": "sk-test-12345678901234567890", "ENABLE_LLM_REMEDIATION": "true"}
+    )
+    assert enabled_cfg.enabled is True
+    assert enabled_cfg.base_url == "https://api.openai.com/v1"
+
+    # Rejected custom URL must disable remediation rather than falling back to OpenAI
     unsafe_url_cfg = load_remediation_config(
         {
             "LLM_API_KEY": "sk-test-12345678901234567890",
+            "ENABLE_LLM_REMEDIATION": "true",
             "LLM_BASE_URL": "http://remote-insecure.example.com/v1",
         }
     )
-    assert unsafe_url_cfg.enabled is True
-    assert unsafe_url_cfg.base_url == "https://api.openai.com/v1"
+    assert unsafe_url_cfg.enabled is False
+    assert unsafe_url_cfg.base_url == ""
+
+    malformed_url_cfg = load_remediation_config(
+        {
+            "LLM_API_KEY": "sk-test-12345678901234567890",
+            "ENABLE_LLM_REMEDIATION": "false",
+            "LLM_BASE_URL": "https://[",
+        }
+    )
+    assert malformed_url_cfg.enabled is False
+    assert malformed_url_cfg.base_url == ""
 
 
 def test_disabled_remediation_makes_zero_http_calls() -> None:
@@ -250,11 +278,38 @@ def test_remediation_degrades_gracefully_on_failures(mode: str) -> None:
     assert out == result
 
 
+def test_remediation_aborts_slow_trickle_stream_after_total_deadline() -> None:
+    class SlowTrickleStream(httpx.SyncByteStream):
+        def __iter__(self):
+            for _ in range(5):
+                time.sleep(0.03)
+                yield b'{"choices": '
+
+    def streaming_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=SlowTrickleStream())
+
+    client = httpx.Client(transport=httpx.MockTransport(streaming_handler))
+    result = _make_sample_scan_result()
+    out = enrich_scan_with_remediation(
+        result,
+        config=RemediationConfig(
+            enabled=True,
+            api_key="sk-test-key-12345678901234567890",
+            timeout_seconds=0.05,
+        ),
+        client=client,
+    )
+
+    assert out.ai_remediation_applied is False
+    assert out == result
+
+
 def test_post_scan_endpoint_applies_optional_remediation_with_mock_llm(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "sk-proj-EndpointTestKey1234567890")
+    monkeypatch.setenv("ENABLE_LLM_REMEDIATION", "true")
     vuln_tgz = _archive_dir(build_vulnerable_repo(tmp_path / "vulnerable_repo"))
 
     def github_handler(request: httpx.Request) -> httpx.Response:
@@ -316,6 +371,7 @@ def test_post_scan_respects_include_ai_remediation_false(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "sk-proj-EndpointTestKey1234567890")
+    monkeypatch.setenv("ENABLE_LLM_REMEDIATION", "true")
     vuln_tgz = _archive_dir(build_vulnerable_repo(tmp_path / "vulnerable_repo_optout"))
     llm_called = False
 
@@ -379,3 +435,37 @@ def test_unsafe_prompt_guard_blocks_outbound_call_when_secret_remains(
     assert called is False
     assert out.ai_remediation_applied is False
     assert out == result
+
+
+def test_post_scan_completes_cleanly_when_malformed_llm_url_and_disabled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-proj-EndpointTestKey1234567890")
+    monkeypatch.setenv("ENABLE_LLM_REMEDIATION", "false")
+    monkeypatch.setenv("LLM_BASE_URL", "https://[")
+    vuln_tgz = _archive_dir(build_vulnerable_repo(tmp_path / "vulnerable_repo_bad_url"))
+
+    def github_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.github.com":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://codeload.github.com/vuln-app/tar.gz/main"},
+            )
+        return httpx.Response(200, content=vuln_tgz)
+
+    gh_client = httpx.Client(transport=httpx.MockTransport(github_handler))
+    app.dependency_overrides[get_http_client] = lambda: gh_client
+    try:
+        client = TestClient(app)
+        resp = client.post(
+            "/scan",
+            json={"owner": "ankit-0903", "repo": "vuln-app", "ref": "main"},
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ai_remediation_applied"] is False
+        assert data["verdict"] == "rebuild_recommended"
+    finally:
+        app.dependency_overrides.clear()
+        gh_client.close()
