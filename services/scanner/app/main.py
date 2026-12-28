@@ -54,6 +54,11 @@ def get_http_client() -> httpx.Client | None:
     return None
 
 
+def get_llm_http_client() -> httpx.Client | None:
+    """FastAPI dependency hook for injecting a custom LLM httpx.Client in tests."""
+    return None
+
+
 @app.get("/health", response_model=HealthResponse)
 def health() -> HealthResponse:
     """Return service liveness metadata."""
@@ -68,10 +73,15 @@ def health() -> HealthResponse:
 def run_scan(
     request: ScanRequest,
     http_client: Annotated[httpx.Client | None, Depends(get_http_client)] = None,
+    llm_client: Annotated[httpx.Client | None, Depends(get_llm_http_client)] = None,
 ) -> ScanResult:
     """Fetch a GitHub repository snapshot safely and execute deterministic analyzers."""
     try:
-        return scan_github_repository(request, client=http_client)
+        return scan_github_repository(
+            request,
+            client=http_client,
+            llm_client=llm_client,
+        )
     except ArchiveTimeoutError as exc:
         raise HTTPException(
             status_code=504,
