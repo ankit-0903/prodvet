@@ -52,6 +52,7 @@ class RemediationConfig:
 def _is_allowed_llm_url(raw_url: str) -> bool:
     try:
         parsed = urlparse(raw_url)
+        _ = parsed.port
         host = (parsed.hostname or "").lower()
     except ValueError:
         return False
@@ -304,7 +305,13 @@ def enrich_scan_with_remediation(
                     request_body=request_body,
                     timeout_seconds=cfg.timeout_seconds,
                 )
-    except (httpx.HTTPError, RemediationTimeoutError, UnicodeDecodeError, ValueError) as exc:
+    except (
+        httpx.HTTPError,
+        httpx.InvalidURL,
+        RemediationTimeoutError,
+        UnicodeDecodeError,
+        ValueError,
+    ) as exc:
         status_code = (
             exc.response.status_code
             if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None

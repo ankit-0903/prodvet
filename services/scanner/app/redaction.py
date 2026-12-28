@@ -182,7 +182,7 @@ def _extract_generic_assigned_secrets(
         if not key_name or not _GENERIC_SECRET_KEY_RE.search(key_name):
             continue
         rhs = line[match.end() :].lstrip()
-        if not rhs or _is_redacted_marker(rhs):
+        if not rhs:
             continue
         if rhs[0] in {'"', "'", "`"}:
             quote = rhs[0]
