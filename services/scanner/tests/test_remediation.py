@@ -1,5 +1,6 @@
 import io
 import json
+import logging
 import tarfile
 import time
 from pathlib import Path
@@ -92,6 +93,7 @@ def test_prompt_sanitizer_scrubs_secrets_pem_uris_and_emails() -> None:
         "Authorization: Bearer abcdef1234567890Secret\n"
         "OPENAI_KEY=sk-proj-RealKeyMaterial1234567890\n"
         'requests.get("https://service.invalid", verify=False) # PASSWORD=Fleet.prod.42\n'
+        'PASSWORD="MyRealLinePassword99"; TOKEN_MASKED="abcd••••wxyz"\n'
         "-----BEGIN PRIVATE KEY-----\nMIIBVQIBADANBgkqhkiG9w\n-----END PRIVATE KEY-----"
     )
     sanitized = sanitize_prompt_text(raw)
@@ -102,13 +104,18 @@ def test_prompt_sanitizer_scrubs_secrets_pem_uris_and_emails() -> None:
     assert "abcdef1234567890Secret" not in sanitized
     assert "sk-proj-RealKeyMaterial1234567890" not in sanitized
     assert "Fleet.prod.42" not in sanitized
+    assert "MyRealLinePassword99" not in sanitized
     assert "PASSWORD=[REDACTED]" in sanitized
+    assert 'TOKEN_MASKED="abcd••••wxyz"' in sanitized
     assert "MIIBVQIBADANBgkqhkiG9w" not in sanitized
     assert "[REDACTED PRIVATE KEY BLOCK]" in sanitized
     assert not contains_unredacted_secret(sanitized)
 
     assert contains_unredacted_secret("postgresql://u:RealPassword123@localhost/app")
     assert contains_unredacted_secret("PASSWORD=Fleet.prod.42")
+    assert contains_unredacted_secret(
+        'PASSWORD="MyRealLinePassword99"; SECRET_MASKED="abcd••••wxyz"'
+    )
     assert not contains_unredacted_secret("postgresql://u:[REDACTED]@localhost/app")
     assert not contains_unredacted_secret("PASSWORD=[REDACTED]")
 
@@ -152,6 +159,20 @@ def test_load_remediation_config_requires_explicit_enable_and_safe_url() -> None
     )
     assert malformed_url_cfg.enabled is False
     assert malformed_url_cfg.base_url == ""
+
+    bad_port_cfg = load_remediation_config(
+        {
+            "LLM_API_KEY": "sk-test-12345678901234567890",
+            "ENABLE_LLM_REMEDIATION": "true",
+            "LLM_BASE_URL": "https://provider.invalid:abc/v1",
+        }
+    )
+    assert bad_port_cfg.enabled is False
+    assert bad_port_cfg.base_url == ""
+    assert (
+        enrich_scan_with_remediation(_make_sample_scan_result(), config=bad_port_cfg)
+        == _make_sample_scan_result()
+    )
 
 
 def test_disabled_remediation_makes_zero_http_calls() -> None:
@@ -278,30 +299,53 @@ def test_remediation_degrades_gracefully_on_failures(mode: str) -> None:
     assert out == result
 
 
-def test_remediation_aborts_slow_trickle_stream_after_total_deadline() -> None:
+def test_remediation_aborts_slow_trickle_stream_after_total_deadline(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    valid_payload = json.dumps(
+        {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "summary": "Should not be applied when deadline expires.",
+                                "fixes": [{"index": 0, "guidance": "Apply remediation safely."}],
+                            }
+                        )
+                    }
+                }
+            ]
+        }
+    ).encode("utf-8")
+    chunk_size = max(1, len(valid_payload) // 4)
+    parts = [valid_payload[i : i + chunk_size] for i in range(0, len(valid_payload), chunk_size)]
+
     class SlowTrickleStream(httpx.SyncByteStream):
         def __iter__(self):
-            for _ in range(5):
+            for chunk in parts:
                 time.sleep(0.03)
-                yield b'{"choices": '
+                yield chunk
 
     def streaming_handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, stream=SlowTrickleStream())
 
     client = httpx.Client(transport=httpx.MockTransport(streaming_handler))
     result = _make_sample_scan_result()
-    out = enrich_scan_with_remediation(
-        result,
-        config=RemediationConfig(
-            enabled=True,
-            api_key="sk-test-key-12345678901234567890",
-            timeout_seconds=0.05,
-        ),
-        client=client,
-    )
+    with caplog.at_level(logging.WARNING, logger="app.remediation"):
+        out = enrich_scan_with_remediation(
+            result,
+            config=RemediationConfig(
+                enabled=True,
+                api_key="sk-test-key-12345678901234567890",
+                timeout_seconds=0.05,
+            ),
+            client=client,
+        )
 
     assert out.ai_remediation_applied is False
     assert out == result
+    assert "error_type=RemediationTimeoutError" in caplog.text
 
 
 def test_post_scan_endpoint_applies_optional_remediation_with_mock_llm(
