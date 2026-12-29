@@ -99,7 +99,7 @@ describe("reportExport", () => {
     );
     expect(markdown).toContain("**Active Triage Projection:** 34/100");
     expect(markdown).toContain("| Secrets & Keys | FAIL | 34/100 |");
-    expect(markdown).toContain("1. [CRITICAL] Exposed secret #1");
+    expect(markdown).toContain("1. [CRITICAL] Exposed secret \\#1");
     expect(markdown).toContain('````\nAPI_KEY="sk-p••••abcd"\n```note```\n````');
   });
 
@@ -158,5 +158,69 @@ describe("reportExport", () => {
         `${idx + 1} 0 obj\n`,
       );
     });
+  });
+
+  it("escapes backslashes, pipes, backticks, and heading injections in Markdown reports", () => {
+    const auditRun = makeSampleAuditRun({
+      repositoryOwner: "ankit\\pipe|owner",
+      repositoryDefaultBranch: "main\\|branch",
+      summary: "Summary line\n# Injected Summary Heading",
+      verdictRationale: "Rationale\n## Injected Rationale Heading",
+    });
+    const findings: FindingRecord[] = [
+      makeFinding(1, {
+        title: "Bad finding\n## Injected Finding Heading",
+        filePath: "src/a`b\n\n## FakeFileHeading.py",
+        description: "# Injected Description Heading\nActual issue details.",
+        remediation: "### Injected Remediation Heading\nBind parameters.",
+      }),
+    ];
+
+    const markdown = formatAuditMarkdownReport({
+      auditRun,
+      findings,
+      breakdown: summarizeFindingSeverities(findings),
+      categoryBreakdown: summarizeFindingsByCategory(findings),
+      scoreProjection: computeAuditScoreProjection(findings),
+    });
+
+    expect(markdown).toContain("ankit\\\\pipe\\|owner/prodvet");
+    expect(markdown).toContain("`main\\|branch`");
+    expect(markdown).toContain("``src/a`b\\n\\n## FakeFileHeading.py:13``");
+    expect(markdown).not.toMatch(/^#{1,3} Injected/m);
+    expect(markdown).not.toMatch(/^## FakeFileHeading/m);
+  });
+
+  it("preserves paragraphs, non-ASCII file paths, and width-based wrapping in PDF reports", () => {
+    const auditRun = makeSampleAuditRun({
+      summary: "Paragraph one.\nParagraph two.",
+    });
+    const wideToken = "m".repeat(76);
+    const findings: FindingRecord[] = [
+      makeFinding(1, {
+        filePath: "src/认证.py",
+        remediation: "Bind parameters.\nPass arguments.",
+      }),
+      makeFinding(2, {
+        filePath: "src/授权.py",
+        description: `Wide token ${wideToken} should wrap inside margins.`,
+      }),
+    ];
+
+    const pdf = buildAuditPdfReport({
+      auditRun,
+      findings,
+      breakdown: summarizeFindingSeverities(findings),
+      categoryBreakdown: summarizeFindingsByCategory(findings),
+      scoreProjection: computeAuditScoreProjection(findings),
+    });
+
+    const raw = pdf.toString("latin1");
+    expect(raw).toContain("Bind parameters.) Tj");
+    expect(raw).toContain("Pass arguments.) Tj");
+    expect(raw).toContain("\\\\u8BA4\\\\u8BC1");
+    expect(raw).toContain("\\\\u6388\\\\u6743");
+    expect(raw).not.toContain("src/??.py");
+    expect(raw).not.toContain(`(${wideToken})`);
   });
 });

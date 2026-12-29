@@ -545,11 +545,18 @@ describe("Audits API routes", () => {
 
     const mdRes = await request(app)
       .get("/api/scans/audit-a-1/report?format=markdown")
-      .set("Cookie", sessionCookie);
+      .set("Cookie", sessionCookie)
+      .set("Origin", "http://localhost:3000");
     expect(mdRes.status).toBe(200);
     expect(mdRes.headers["content-type"]).toContain("text/markdown");
     expect(mdRes.headers["content-disposition"]).toMatch(
       /attachment; filename="prodvet-ankit-0903-prodvet-audit-a\.md"/,
+    );
+    expect(mdRes.headers["access-control-expose-headers"]?.toLowerCase()).toContain(
+      "content-disposition",
+    );
+    expect(mdRes.headers["access-control-expose-headers"]?.toLowerCase()).toContain(
+      "content-disposition",
     );
     expect(mdRes.headers["cache-control"]).toBe("no-store");
     expect(mdRes.text).toContain("# ProdVet Security Audit Report");
@@ -558,6 +565,7 @@ describe("Audits API routes", () => {
     const pdfRes = await request(app)
       .get("/api/audits/audit-a-1/report?format=pdf")
       .set("Cookie", sessionCookie)
+      .set("Origin", "http://localhost:3000")
       .buffer(true)
       .parse((res, callback) => {
         const chunks: Buffer[] = [];
@@ -569,6 +577,12 @@ describe("Audits API routes", () => {
     expect(pdfRes.headers["content-type"]).toContain("application/pdf");
     expect(pdfRes.headers["content-disposition"]).toMatch(
       /attachment; filename="prodvet-ankit-0903-prodvet-audit-a\.pdf"/,
+    );
+    expect(pdfRes.headers["access-control-expose-headers"]?.toLowerCase()).toContain(
+      "content-disposition",
+    );
+    expect(pdfRes.headers["access-control-expose-headers"]?.toLowerCase()).toContain(
+      "content-disposition",
     );
     const pdfBuffer = pdfRes.body as Buffer;
     expect(pdfBuffer.subarray(0, 8).toString("ascii")).toBe("%PDF-1.4");
