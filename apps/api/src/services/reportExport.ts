@@ -82,10 +82,57 @@ function escapeMarkdownSingleLine(text: string): string {
 }
 
 function escapeMarkdownProse(text: string): string {
-  return text
-    .replace(/\r\n/g, "\n")
-    .replace(/^([ \t]{0,3})(#{1,6})(?=[ \t]|$)/gm, "$1\\$2")
-    .replace(/^([ \t]{0,3})>/gm, "$1\\>");
+  const normalized = text.replace(/\r\n?/g, "\n");
+  const rawLines = normalized.split("\n");
+  const out: string[] = [];
+
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const line = rawLines[i] ?? "";
+    const openMatch = /^([ \t]{0,3})(`{3,}|~{3,})(.*)$/.exec(line);
+    if (openMatch) {
+      const fence = openMatch[2] ?? "";
+      const fenceChar = fence[0] ?? "`";
+      const infoString = openMatch[3] ?? "";
+      const validOpen = fenceChar !== "`" || !infoString.includes("`");
+
+      if (validOpen) {
+        let closeIndex = -1;
+        for (let j = i + 1; j < rawLines.length; j += 1) {
+          const candidate = rawLines[j] ?? "";
+          const closeMatch = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(candidate);
+          const closeFence = closeMatch?.[1];
+          if (
+            closeFence &&
+            closeFence[0] === fenceChar &&
+            closeFence.length >= fence.length
+          ) {
+            closeIndex = j;
+            break;
+          }
+        }
+
+        if (closeIndex !== -1) {
+          for (let k = i; k <= closeIndex; k += 1) {
+            out.push(rawLines[k] ?? "");
+          }
+          i = closeIndex;
+          continue;
+        }
+      }
+
+      // Neutralize an unmatched fence line so it cannot swallow later sections.
+      out.push(line.replace(/^([ \t]{0,3})([`~])/, "$1\\$2"));
+      continue;
+    }
+
+    out.push(
+      line
+        .replace(/^([ \t]{0,3})(#{1,6})(?=[ \t]|$)/, "$1\\$2")
+        .replace(/^([ \t]{0,3})>/, "$1\\>"),
+    );
+  }
+
+  return out.join("\n");
 }
 
 function inlineCodeSpan(raw: string): string {
@@ -325,6 +372,9 @@ const HELVETICA_BOLD_WIDTHS: Record<string, number> = {
   "#": 556,
   "%": 889,
   "&": 722,
+  ":": 333,
+  ";": 333,
+  "?": 611,
   "@": 975,
   A: 722,
   B: 722,
