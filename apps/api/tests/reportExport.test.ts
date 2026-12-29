@@ -160,33 +160,47 @@ describe("reportExport", () => {
     });
   });
 
-  it("escapes backslashes, pipes, backticks, and heading injections in Markdown reports", () => {
+  it("escapes backslashes, pipes, backticks, and heading injections while preserving fenced code blocks in Markdown reports", () => {
     const auditRun = makeSampleAuditRun({
       repositoryOwner: "ankit\\pipe|owner",
       repositoryDefaultBranch: "main\\|branch",
       summary: "Summary line\n# Injected Summary Heading",
-      verdictRationale: "Rationale\n## Injected Rationale Heading",
     });
     const findings: FindingRecord[] = [
       makeFinding(1, {
         title: "Bad finding\n## Injected Finding Heading",
         filePath: "src/a`b\n\n## FakeFileHeading.py",
-        description: "# Injected Description Heading\nActual issue details.",
-        remediation: "### Injected Remediation Heading\nBind parameters.",
+        description:
+          "# Injected Description Heading\nActual issue details.\n```python\n# Unclosed fence heading",
+        remediation:
+          "```python\n# Apply fix inside fence\n> Keep quote inside fence\n```\n### Injected Remediation Heading\nBind parameters.",
       }),
     ];
 
+    const baseProjection = computeAuditScoreProjection(findings);
     const markdown = formatAuditMarkdownReport({
       auditRun,
       findings,
       breakdown: summarizeFindingSeverities(findings),
       categoryBreakdown: summarizeFindingsByCategory(findings),
-      scoreProjection: computeAuditScoreProjection(findings),
+      scoreProjection: {
+        ...baseProjection,
+        verdictRationale: [
+          "Rationale\n## Injected Rationale Heading",
+          ...baseProjection.verdictRationale,
+        ],
+      },
     });
 
     expect(markdown).toContain("ankit\\\\pipe\\|owner/prodvet");
     expect(markdown).toContain("`main\\|branch`");
     expect(markdown).toContain("``src/a`b\\n\\n## FakeFileHeading.py:13``");
+    expect(markdown).toContain("- Rationale \\#\\# Injected Rationale Heading");
+    expect(markdown).toContain(
+      "```python\n# Apply fix inside fence\n> Keep quote inside fence\n```",
+    );
+    expect(markdown).toContain("\\### Injected Remediation Heading");
+    expect(markdown).toContain("\\# Unclosed fence heading");
     expect(markdown).not.toMatch(/^#{1,3} Injected/m);
     expect(markdown).not.toMatch(/^## FakeFileHeading/m);
   });
@@ -198,6 +212,7 @@ describe("reportExport", () => {
     const wideToken = "m".repeat(76);
     const findings: FindingRecord[] = [
       makeFinding(1, {
+        title: `Bold heading: with; questions? ${"W".repeat(42)}`,
         filePath: "src/认证.py",
         remediation: "Bind parameters.\nPass arguments.",
       }),
@@ -221,6 +236,26 @@ describe("reportExport", () => {
     expect(raw).toContain("\\\\u8BA4\\\\u8BC1");
     expect(raw).toContain("\\\\u6388\\\\u6743");
     expect(raw).not.toContain("src/??.py");
-    expect(raw).not.toContain(`(${wideToken})`);
+    expect(raw).not.toContain(wideToken);
+
+    const tjLines = Array.from(
+      raw.matchAll(/^BT \/F(\d+) ([0-9.]+) Tf 1 0 0 1 48 [0-9.]+ Tm \((.*)\) Tj ET$/gm),
+    ).map((m) => ({
+      font: `F${m[1]}`,
+      size: Number(m[2]),
+      text: (m[3] ?? "").replace(/\\([()\\])/g, "$1"),
+    }));
+    const mRunLines = tjLines.filter((line) => /^m+$/.test(line.text));
+    expect(mRunLines.length).toBeGreaterThan(0);
+    for (const line of mRunLines) {
+      expect(line.text.length).toBeLessThan(76);
+    }
+    const boldHeadingLines = tjLines.filter(
+      (line) => line.font === "F2" && line.text.includes("W".repeat(10)),
+    );
+    expect(boldHeadingLines.length).toBeGreaterThan(0);
+    for (const line of boldHeadingLines) {
+      expect(line.text.length).toBeLessThan(65);
+    }
   });
 });
