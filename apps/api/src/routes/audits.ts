@@ -24,6 +24,12 @@ import {
 } from "../repositories/findingsRepo.js";
 import { findRepositoryByIdForUser } from "../repositories/repositoriesRepo.js";
 import type { AuditJobQueue } from "../services/auditQueue.js";
+import {
+  buildAuditPdfReport,
+  buildReportFilename,
+  formatAuditMarkdownReport,
+  type ReportFormat,
+} from "../services/reportExport.js";
 import { sanitizeDiagnosticMessage } from "../services/scannerClient.js";
 import { isValidGitBranchName } from "../utils/githubUrl.js";
 
@@ -52,6 +58,11 @@ const triggerScanBodySchema = z
 const updateFindingStatusBodySchema = z.object({
   status: z.enum(["open", "acknowledged", "fixed", "false_positive"]),
 });
+
+const exportReportFormatSchema = z
+  .enum(["markdown", "md", "pdf"])
+  .optional()
+  .default("markdown");
 
 function isInvalidUuidDatabaseError(err: unknown): boolean {
   return (
@@ -328,6 +339,119 @@ export function createAuditsRouter(env: Env, deps: AuditsRouterDeps = {}): Route
 
   router.get("/audits/:auditId", ...routeMiddleware, handleGetAuditDetail);
   router.get("/scans/:id", ...routeMiddleware, handleGetAuditDetail);
+
+  const handleExportAuditReport = async (
+    req: AuthenticatedRequest,
+    res: Response,
+    next: NextFunction,
+  ): Promise<void> => {
+    if (!requireDatabase(deps, res)) {
+      return;
+    }
+
+    const parsedAuditId = resourceIdSchema.safeParse(req.params.auditId ?? req.params.id);
+    if (!parsedAuditId.success) {
+      sendInvalidId(res);
+      return;
+    }
+
+    const rawFormat =
+      typeof req.query.format === "string"
+        ? req.query.format.trim().toLowerCase()
+        : req.query.format;
+    const parsedFormat = exportReportFormatSchema.safeParse(rawFormat);
+    if (!parsedFormat.success) {
+      res.status(400).json({
+        error: "invalid_format",
+        message: "Report format must be 'markdown' or 'pdf'",
+      });
+      return;
+    }
+    const format: ReportFormat = parsedFormat.data === "pdf" ? "pdf" : "markdown";
+
+    try {
+      const auditRun = await findAuditRunByIdForUser(
+        deps.db,
+        parsedAuditId.data,
+        req.user!.id,
+      );
+      if (!auditRun) {
+        res.status(404).json({
+          error: "audit_not_found",
+          message: "Audit run not found",
+        });
+        return;
+      }
+
+      if (auditRun.status !== "completed") {
+        res.status(409).json({
+          error: "audit_not_completed",
+          message: "Security reports can only be exported for completed audits",
+        });
+        return;
+      }
+
+      const findings = await listFindingsByAuditRunForUser(
+        deps.db,
+        auditRun.id,
+        req.user!.id,
+      );
+      const breakdown = summarizeFindingSeverities(findings);
+      const categoryBreakdown = summarizeFindingsByCategory(findings);
+      const scoreProjection = computeAuditScoreProjection(findings);
+      const filename = buildReportFilename(auditRun, format);
+
+      try {
+        await recordAuditLog(deps.db, {
+          actorUserId: req.user!.id,
+          action: "report.exported",
+          resourceType: "audit_run",
+          resourceId: auditRun.id,
+          metadata: {
+            repositoryId: auditRun.repositoryId,
+            format,
+          },
+        });
+      } catch {
+        // Do not block report download if auxiliary audit log insertion fails.
+      }
+
+      res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+      res.setHeader("Cache-Control", "no-store");
+
+      if (format === "pdf") {
+        const pdfBuffer = buildAuditPdfReport({
+          auditRun,
+          findings,
+          breakdown,
+          categoryBreakdown,
+          scoreProjection,
+        });
+        res.setHeader("Content-Type", "application/pdf");
+        res.status(200).send(pdfBuffer);
+        return;
+      }
+
+      const markdown = formatAuditMarkdownReport({
+        auditRun,
+        findings,
+        breakdown,
+        categoryBreakdown,
+        scoreProjection,
+      });
+      res.setHeader("Content-Type", "text/markdown; charset=utf-8");
+      res.status(200).send(markdown);
+    } catch (err) {
+      if (isInvalidUuidDatabaseError(err)) {
+        sendInvalidId(res);
+        return;
+      }
+      next(err);
+    }
+  };
+
+  router.get("/audits/:auditId/report", ...routeMiddleware, handleExportAuditReport);
+  router.get("/scans/:id/report", ...routeMiddleware, handleExportAuditReport);
 
   router.patch(
     "/findings/:findingId",
