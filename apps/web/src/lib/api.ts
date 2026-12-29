@@ -17,6 +17,94 @@ export interface RepositoryItem {
   createdAt: string;
 }
 
+export type AuditRunStatus = "queued" | "running" | "completed" | "failed";
+export type AuditVerdict = "production_ready" | "fix_required" | "rebuild_recommended";
+
+export type FindingCategory =
+  "secrets" | "auth" | "database" | "config" | "dependencies" | "architecture";
+
+export type FindingSeverity = "critical" | "high" | "medium" | "low";
+export type FindingStatus = "open" | "acknowledged" | "fixed" | "false_positive";
+export type CategoryScoreStatus = "pass" | "warn" | "fail";
+
+export interface AuditRunItem {
+  id: string;
+  repositoryId: string;
+  triggeredBy: string | null;
+  commitSha: string | null;
+  status: AuditRunStatus;
+  riskScore: number | null;
+  verdict: AuditVerdict | null;
+  summary: string | null;
+  startedAt: string | null;
+  completedAt: string | null;
+  createdAt: string;
+}
+
+export interface AuditRunDetail extends AuditRunItem {
+  repositoryOwner: string;
+  repositoryName: string;
+  repositoryUrl: string;
+  repositoryDefaultBranch: string;
+}
+
+export interface FindingItem {
+  id: string;
+  auditRunId: string;
+  ruleId: string;
+  category: FindingCategory;
+  severity: FindingSeverity;
+  title: string;
+  description: string;
+  filePath: string;
+  lineNumber: number | null;
+  evidenceRedacted: string | null;
+  remediation: string;
+  status: FindingStatus;
+  createdAt: string;
+}
+
+export interface FindingSeverityBreakdown {
+  critical: number;
+  high: number;
+  medium: number;
+  low: number;
+  total: number;
+}
+
+export interface CategoryScoreItem {
+  category: FindingCategory;
+  findingCount: number;
+  critical: number;
+  high: number;
+  medium: number;
+  low: number;
+  weightedPoints: number;
+  riskScore: number;
+  status: CategoryScoreStatus;
+}
+
+export interface AuditScoreProjection {
+  activeRiskScore: number;
+  projectedVerdict: AuditVerdict;
+  openFindingCount: number;
+  resolvedFindingCount: number;
+  verdictRationale: string[];
+}
+
+export interface RepositoryAuditsResponse {
+  repository: RepositoryItem;
+  audits: AuditRunItem[];
+}
+
+export interface AuditDetailResponse {
+  auditRun: AuditRunDetail;
+  findings: FindingItem[];
+  breakdown: FindingSeverityBreakdown;
+  categoryBreakdown: CategoryScoreItem[] | null;
+  scoreProjection: AuditScoreProjection | null;
+}
+
 export class ApiError extends Error {
   public readonly status: number;
   public readonly code: string;
@@ -89,21 +177,36 @@ export async function fetchCurrentUser(): Promise<UserProfile | null> {
   return data.user;
 }
 
-/**
- * Clear the active session cookie and notify the auth audit log.
- */
-export async function logoutUser(): Promise<void> {
+async function fetchWithCsrf(
+  path: string,
+  method: "POST" | "PATCH" | "DELETE",
+  body?: unknown,
+): Promise<Response> {
   const csrfToken = await fetchCsrfToken();
-  const response = await fetch(`${API_BASE_URL}/api/auth/logout`, {
-    method: "POST",
+  const headers: Record<string, string> = {
+    "x-csrf-token": csrfToken,
+  };
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+
+  const response = await fetch(`${API_BASE_URL}${path}`, {
+    method,
     credentials: "include",
-    headers: {
-      "x-csrf-token": csrfToken,
-    },
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   if (!response.ok) {
     throw await parseError(response);
   }
+  return response;
+}
+
+/**
+ * Clear the active session cookie and notify the auth audit log.
+ */
+export async function logoutUser(): Promise<void> {
+  await fetchWithCsrf("/api/auth/logout", "POST");
 }
 
 /**
@@ -129,20 +232,77 @@ export async function registerRepository(input: {
   githubRepoUrl: string;
   defaultBranch?: string;
 }): Promise<RepositoryItem> {
-  const csrfToken = await fetchCsrfToken();
-  const response = await fetch(`${API_BASE_URL}/api/repositories`, {
-    method: "POST",
-    credentials: "include",
-    headers: {
-      "Content-Type": "application/json",
-      "x-csrf-token": csrfToken,
+  const response = await fetchWithCsrf("/api/repositories", "POST", input);
+  const data = (await response.json()) as { repository: RepositoryItem };
+  return data.repository;
+}
+
+/**
+ * Queue a new security scan for a connected repository.
+ */
+export async function triggerRepositoryScan(
+  repositoryId: string,
+  ref?: string,
+): Promise<AuditRunItem> {
+  const trimmedRef = ref?.trim();
+  const response = await fetchWithCsrf(
+    `/api/repositories/${encodeURIComponent(repositoryId)}/scans`,
+    "POST",
+    trimmedRef ? { ref: trimmedRef } : {},
+  );
+  const data = (await response.json()) as { auditRun: AuditRunItem };
+  return data.auditRun;
+}
+
+/**
+ * List recent audit runs for a connected repository.
+ */
+export async function listRepositoryAudits(
+  repositoryId: string,
+  limit: number = 10,
+): Promise<RepositoryAuditsResponse> {
+  const response = await fetch(
+    `${API_BASE_URL}/api/repositories/${encodeURIComponent(repositoryId)}/audits?limit=${encodeURIComponent(String(limit))}`,
+    {
+      method: "GET",
+      credentials: "include",
     },
-    body: JSON.stringify(input),
-  });
+  );
   if (!response.ok) {
     throw await parseError(response);
   }
+  return (await response.json()) as RepositoryAuditsResponse;
+}
 
-  const data = (await response.json()) as { repository: RepositoryItem };
-  return data.repository;
+/**
+ * Fetch detailed audit metadata, category scoring, projection, and sorted findings.
+ */
+export async function fetchScanDetail(auditId: string): Promise<AuditDetailResponse> {
+  const response = await fetch(
+    `${API_BASE_URL}/api/scans/${encodeURIComponent(auditId)}`,
+    {
+      method: "GET",
+      credentials: "include",
+    },
+  );
+  if (!response.ok) {
+    throw await parseError(response);
+  }
+  return (await response.json()) as AuditDetailResponse;
+}
+
+/**
+ * Update triage status of a finding owned by the signed-in user.
+ */
+export async function updateFindingStatus(
+  findingId: string,
+  status: FindingStatus,
+): Promise<FindingItem> {
+  const response = await fetchWithCsrf(
+    `/api/findings/${encodeURIComponent(findingId)}`,
+    "PATCH",
+    { status },
+  );
+  const data = (await response.json()) as { finding: FindingItem };
+  return data.finding;
 }
