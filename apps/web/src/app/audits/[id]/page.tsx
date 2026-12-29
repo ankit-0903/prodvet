@@ -170,11 +170,15 @@ export default function AuditDetailPage() {
     if (!detail || detail.auditRun.status !== "completed") {
       return;
     }
+    const requestedId = detail.auditRun.id;
     setExportError(null);
     setExportingFormat(format);
     try {
-      await downloadScanReport(detail.auditRun.id, format);
+      await downloadScanReport(requestedId, format);
     } catch (err) {
+      if (activeAuditIdRef.current !== requestedId) {
+        return;
+      }
       if (err instanceof ApiError && err.status === 401) {
         setUser(null);
         setDetail(null);

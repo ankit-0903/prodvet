@@ -68,9 +68,37 @@ export function buildReportFilename(
 
 function escapeMarkdownCell(text: string): string {
   return text
+    .replace(/\\/g, "\\\\")
     .replace(/\|/g, "\\|")
     .replace(/[\r\n]+/g, " ")
     .trim();
+}
+
+function escapeMarkdownSingleLine(text: string): string {
+  return text
+    .replace(/[\r\n]+/g, " ")
+    .replace(/([\\`#*_{}[\]()<>|])/g, "\\$1")
+    .trim();
+}
+
+function escapeMarkdownProse(text: string): string {
+  return text
+    .replace(/\r\n/g, "\n")
+    .replace(/^([ \t]{0,3})(#{1,6})(?=[ \t]|$)/gm, "$1\\$2")
+    .replace(/^([ \t]{0,3})>/gm, "$1\\>");
+}
+
+function inlineCodeSpan(raw: string): string {
+  const singleLine = raw.replace(/\r?\n/g, "\\n");
+  const maxRun = Math.max(
+    0,
+    ...Array.from(singleLine.matchAll(/`+/g), (match) => match[0].length),
+  );
+  const fence = "`".repeat(maxRun + 1);
+  const needsPadding = singleLine.startsWith("`") || singleLine.endsWith("`");
+  return needsPadding
+    ? `${fence} ${singleLine} ${fence}`
+    : `${fence}${singleLine}${fence}`;
 }
 
 function fencedBlock(content: string): string {
@@ -105,24 +133,24 @@ export function formatAuditMarkdownReport(input: AuditReportInput): string {
     "",
     "## Executive Summary",
     "",
-    `- **Repository:** ${auditRun.repositoryOwner}/${auditRun.repositoryName}`,
-    `- **Repository URL:** ${auditRun.repositoryUrl}`,
-    `- **Default Branch:** ${auditRun.repositoryDefaultBranch}`,
-    `- **Commit SHA:** ${auditRun.commitSha ?? "N/A"}`,
-    `- **Audit Run ID:** \`${auditRun.id}\``,
+    `- **Repository:** ${escapeMarkdownSingleLine(auditRun.repositoryOwner)}/${escapeMarkdownSingleLine(auditRun.repositoryName)}`,
+    `- **Repository URL:** ${inlineCodeSpan(auditRun.repositoryUrl)}`,
+    `- **Default Branch:** ${inlineCodeSpan(auditRun.repositoryDefaultBranch)}`,
+    `- **Commit SHA:** ${auditRun.commitSha ? inlineCodeSpan(auditRun.commitSha) : "N/A"}`,
+    `- **Audit Run ID:** ${inlineCodeSpan(auditRun.id)}`,
     `- **Completed At:** ${formatIso(auditRun.completedAt ?? auditRun.createdAt)}`,
     `- **Initial Risk Score:** ${auditRun.riskScore ?? scoreProjection.activeRiskScore}/100 (**${verdictLabel}**)`,
     `- **Active Triage Projection:** ${scoreProjection.activeRiskScore}/100 (**${projectedVerdictLabel}**, ${scoreProjection.openFindingCount} active / ${scoreProjection.resolvedFindingCount} resolved)`,
   ];
 
   if (auditRun.summary) {
-    lines.push(`- **Scan Summary:** ${auditRun.summary}`);
+    lines.push(`- **Scan Summary:** ${escapeMarkdownSingleLine(auditRun.summary)}`);
   }
 
   if (scoreProjection.verdictRationale.length > 0) {
     lines.push("", "### Verdict Rationale", "");
     for (const reason of scoreProjection.verdictRationale) {
-      lines.push(`- ${reason}`);
+      lines.push(`- ${escapeMarkdownSingleLine(reason)}`);
     }
   }
 
@@ -157,14 +185,14 @@ export function formatAuditMarkdownReport(input: AuditReportInput): string {
           ? `${finding.filePath}:${finding.lineNumber}`
           : finding.filePath;
       lines.push(
-        `### ${index + 1}. [${finding.severity.toUpperCase()}] ${finding.title}`,
+        `### ${index + 1}. [${finding.severity.toUpperCase()}] ${escapeMarkdownSingleLine(finding.title)}`,
         "",
-        `- **Rule ID:** \`${finding.ruleId}\``,
+        `- **Rule ID:** ${inlineCodeSpan(finding.ruleId)}`,
         `- **Domain:** ${CATEGORY_LABELS[finding.category]}`,
         `- **Status:** ${STATUS_LABELS[finding.status]}`,
-        `- **Location:** \`${location}\``,
+        `- **Location:** ${inlineCodeSpan(location)}`,
         "",
-        finding.description,
+        escapeMarkdownProse(finding.description),
       );
 
       if (finding.evidenceRedacted) {
@@ -176,7 +204,13 @@ export function formatAuditMarkdownReport(input: AuditReportInput): string {
         );
       }
 
-      lines.push("", "**Remediation:**", "", finding.remediation, "");
+      lines.push(
+        "",
+        "**Remediation:**",
+        "",
+        escapeMarkdownProse(finding.remediation),
+        "",
+      );
     });
   }
 
@@ -193,49 +227,251 @@ interface PdfLineSpec {
   gapBefore?: number;
 }
 
-function toPdfAscii(raw: string): string {
-  return raw
+const PDF_USABLE_WIDTH_PT = 516;
+
+// Approximate Adobe Type1 Helvetica & Helvetica-Bold em-widths (thousandths of em)
+// bounded conservatively on wide glyphs so rendered lines never overflow the page margin.
+const HELVETICA_WIDTHS: Record<string, number> = {
+  " ": 278,
+  "!": 278,
+  '"': 355,
+  "#": 556,
+  $: 556,
+  "%": 889,
+  "&": 667,
+  "'": 191,
+  "(": 333,
+  ")": 333,
+  "*": 389,
+  "+": 584,
+  ",": 278,
+  "-": 333,
+  ".": 278,
+  "/": 278,
+  ":": 278,
+  ";": 278,
+  "<": 584,
+  "=": 584,
+  ">": 584,
+  "?": 556,
+  "@": 1015,
+  "[": 278,
+  "\\": 278,
+  "]": 278,
+  "^": 469,
+  _: 556,
+  "`": 333,
+  "{": 334,
+  "|": 260,
+  "}": 334,
+  "~": 584,
+  A: 667,
+  B: 667,
+  C: 722,
+  D: 722,
+  E: 667,
+  F: 611,
+  G: 778,
+  H: 722,
+  I: 278,
+  J: 500,
+  K: 667,
+  L: 556,
+  M: 833,
+  N: 722,
+  O: 778,
+  P: 667,
+  Q: 778,
+  R: 722,
+  S: 667,
+  T: 611,
+  U: 722,
+  V: 667,
+  W: 944,
+  X: 667,
+  Y: 667,
+  Z: 611,
+  a: 556,
+  b: 556,
+  c: 500,
+  d: 556,
+  e: 556,
+  f: 278,
+  g: 556,
+  h: 556,
+  i: 222,
+  j: 222,
+  k: 500,
+  l: 222,
+  m: 833,
+  n: 556,
+  o: 556,
+  p: 556,
+  q: 556,
+  r: 333,
+  s: 500,
+  t: 278,
+  u: 556,
+  v: 500,
+  w: 722,
+  x: 500,
+  y: 500,
+  z: 500,
+};
+
+const HELVETICA_BOLD_WIDTHS: Record<string, number> = {
+  ...HELVETICA_WIDTHS,
+  "!": 333,
+  "#": 556,
+  "%": 889,
+  "&": 722,
+  "@": 975,
+  A: 722,
+  B: 722,
+  C: 722,
+  D: 722,
+  E: 667,
+  F: 611,
+  G: 778,
+  H: 722,
+  I: 278,
+  J: 556,
+  K: 722,
+  L: 611,
+  M: 833,
+  N: 722,
+  O: 778,
+  P: 667,
+  Q: 778,
+  R: 722,
+  S: 667,
+  T: 611,
+  U: 722,
+  V: 667,
+  W: 944,
+  X: 667,
+  Y: 667,
+  Z: 611,
+  a: 556,
+  b: 611,
+  c: 556,
+  d: 611,
+  e: 556,
+  f: 333,
+  g: 611,
+  h: 611,
+  i: 278,
+  j: 278,
+  k: 556,
+  l: 278,
+  m: 889,
+  n: 611,
+  o: 611,
+  p: 611,
+  q: 611,
+  r: 389,
+  s: 556,
+  t: 333,
+  u: 611,
+  v: 556,
+  w: 778,
+  x: 556,
+  y: 556,
+  z: 500,
+};
+
+function measurePdfTextWidth(text: string, font: PdfFontKey, size: number): number {
+  if (font === "F3") {
+    return text.length * 600 * (size / 1000);
+  }
+  const table = font === "F2" ? HELVETICA_BOLD_WIDTHS : HELVETICA_WIDTHS;
+  const fallbackWidth = font === "F2" ? 667 : 611;
+  let totalEm = 0;
+  for (const ch of text) {
+    if (ch >= "0" && ch <= "9") {
+      totalEm += 556;
+    } else {
+      totalEm += table[ch] ?? fallbackWidth;
+    }
+  }
+  return totalEm * (size / 1000);
+}
+
+function toPdfSafeText(rawParagraph: string): string {
+  const mapped = rawParagraph
     .replace(/\u2022/g, "*")
     .replace(/[\u2018\u2019]/g, "'")
     .replace(/[\u201C\u201D]/g, '"')
     .replace(/[\u2013\u2014]/g, "--")
     .replace(/\u2192/g, "->")
-    .replace(/\u00B7/g, "-")
-    .replace(/[^\x20-\x7E]/g, "?");
+    .replace(/\u00B7/g, "-");
+
+  const out: string[] = [];
+  for (const ch of mapped) {
+    const code = ch.codePointAt(0) ?? 0x3f;
+    if (code >= 0x20 && code <= 0x7e) {
+      out.push(ch);
+    } else if (code === 0x09) {
+      out.push("  ");
+    } else if (code <= 0xffff) {
+      out.push(`\\u${code.toString(16).toUpperCase().padStart(4, "0")}`);
+    } else {
+      out.push(`\\u{${code.toString(16).toUpperCase()}}`);
+    }
+  }
+  return out.join("");
 }
 
 function escapePdfString(asciiText: string): string {
   return asciiText.replace(/\\/g, "\\\\").replace(/\(/g, "\\(").replace(/\)/g, "\\)");
 }
 
-function wrapText(text: string, maxChars: number): string[] {
-  const normalized = toPdfAscii(text);
-  const rawParagraphs = normalized.split(/\r?\n/);
+function splitWordByWidth(word: string, font: PdfFontKey, size: number): string[] {
+  const parts: string[] = [];
+  let current = "";
+  for (const ch of word) {
+    const candidate = `${current}${ch}`;
+    if (current && measurePdfTextWidth(candidate, font, size) > PDF_USABLE_WIDTH_PT) {
+      parts.push(current);
+      current = ch;
+    } else {
+      current = candidate;
+    }
+  }
+  if (current) {
+    parts.push(current);
+  }
+  return parts;
+}
+
+function wrapText(text: string, font: PdfFontKey, size: number): string[] {
+  // Split paragraphs before normalizing non-ASCII glyphs so line breaks are preserved.
+  const rawParagraphs = text.split(/\r?\n/);
   const result: string[] = [];
 
-  for (const para of rawParagraphs) {
-    const trimmed = para.trimEnd();
-    if (!trimmed) {
+  for (const rawPara of rawParagraphs) {
+    const safePara = toPdfSafeText(rawPara).trimEnd();
+    if (!safePara) {
       result.push("");
       continue;
     }
 
-    const words = trimmed.split(/\s+/);
+    const words = safePara.split(/\s+/);
     let current = "";
     for (const word of words) {
-      if (word.length > maxChars) {
+      if (measurePdfTextWidth(word, font, size) > PDF_USABLE_WIDTH_PT) {
         if (current) {
           result.push(current);
           current = "";
         }
-        for (let i = 0; i < word.length; i += maxChars) {
-          result.push(word.slice(i, i + maxChars));
-        }
+        const splitParts = splitWordByWidth(word, font, size);
+        result.push(...splitParts.slice(0, -1));
+        current = splitParts[splitParts.length - 1] ?? "";
         continue;
       }
 
       const candidate = current ? `${current} ${word}` : word;
-      if (candidate.length <= maxChars) {
+      if (measurePdfTextWidth(candidate, font, size) <= PDF_USABLE_WIDTH_PT) {
         current = candidate;
       } else {
         if (current) {
@@ -261,10 +497,9 @@ function buildPdfLayoutLines(input: AuditReportInput): PdfLineSpec[] {
     font: PdfFontKey,
     size: number,
     leading: number,
-    maxChars: number,
     gapBeforeFirst = 0,
   ) => {
-    const wrapped = wrapText(text, maxChars);
+    const wrapped = wrapText(text, font, size);
     wrapped.forEach((line, idx) => {
       lines.push({
         text: line,
@@ -281,30 +516,27 @@ function buildPdfLayoutLines(input: AuditReportInput): PdfLineSpec[] {
     : VERDICT_LABELS[scoreProjection.projectedVerdict];
   const projectedVerdictLabel = VERDICT_LABELS[scoreProjection.projectedVerdict];
 
-  pushWrapped("ProdVet Security Audit Report", "F2", 18, 22, 54);
+  pushWrapped("ProdVet Security Audit Report", "F2", 18, 22);
   pushWrapped(
     `${auditRun.repositoryOwner}/${auditRun.repositoryName} (${auditRun.repositoryDefaultBranch})`,
     "F1",
     11,
     15,
-    82,
     4,
   );
-  pushWrapped(`Audit ID: ${auditRun.id}`, "F3", 9, 13, 88, 4);
-  pushWrapped(`Commit SHA: ${auditRun.commitSha ?? "N/A"}`, "F3", 9, 13, 88);
+  pushWrapped(`Audit ID: ${auditRun.id}`, "F3", 9, 13, 4);
+  pushWrapped(`Commit SHA: ${auditRun.commitSha ?? "N/A"}`, "F3", 9, 13);
   pushWrapped(
     `Completed At: ${formatIso(auditRun.completedAt ?? auditRun.createdAt)}`,
     "F1",
     10,
     14,
-    86,
   );
   pushWrapped(
     `Initial Score: ${auditRun.riskScore ?? scoreProjection.activeRiskScore}/100 (${verdictLabel})`,
     "F2",
     11,
     15,
-    80,
     6,
   );
   pushWrapped(
@@ -312,41 +544,38 @@ function buildPdfLayoutLines(input: AuditReportInput): PdfLineSpec[] {
     "F1",
     10,
     14,
-    86,
   );
 
   if (auditRun.summary) {
-    pushWrapped(`Summary: ${auditRun.summary}`, "F1", 10, 14, 86, 4);
+    pushWrapped(`Summary: ${auditRun.summary}`, "F1", 10, 14, 4);
   }
 
   if (scoreProjection.verdictRationale.length > 0) {
-    pushWrapped("Verdict Rationale", "F2", 12, 16, 72, 10);
+    pushWrapped("Verdict Rationale", "F2", 12, 16, 10);
     for (const reason of scoreProjection.verdictRationale) {
-      pushWrapped(`- ${reason}`, "F1", 10, 14, 84);
+      pushWrapped(`- ${reason}`, "F1", 10, 14);
     }
   }
 
-  pushWrapped("Severity Summary", "F2", 12, 16, 72, 10);
+  pushWrapped("Severity Summary", "F2", 12, 16, 10);
   pushWrapped(
     `Critical: ${breakdown.critical} | High: ${breakdown.high} | Medium: ${breakdown.medium} | Low: ${breakdown.low} | Total: ${breakdown.total}`,
     "F1",
     10,
     14,
-    86,
   );
 
-  pushWrapped("Security Domain Breakdown", "F2", 12, 16, 72, 10);
+  pushWrapped("Security Domain Breakdown", "F2", 12, 16, 10);
   for (const cat of categoryBreakdown) {
     pushWrapped(
       `- ${CATEGORY_LABELS[cat.category]} [${cat.status.toUpperCase()}]: risk ${cat.riskScore}/100 (${cat.findingCount} findings: ${cat.critical}C / ${cat.high}H / ${cat.medium}M / ${cat.low}L)`,
       "F1",
       9.5,
       13.5,
-      88,
     );
   }
 
-  pushWrapped(`Findings (${findings.length})`, "F2", 13, 17, 68, 12);
+  pushWrapped(`Findings (${findings.length})`, "F2", 13, 17, 12);
 
   if (findings.length === 0) {
     pushWrapped(
@@ -354,7 +583,6 @@ function buildPdfLayoutLines(input: AuditReportInput): PdfLineSpec[] {
       "F1",
       10,
       14,
-      86,
       4,
     );
   } else {
@@ -368,7 +596,6 @@ function buildPdfLayoutLines(input: AuditReportInput): PdfLineSpec[] {
         "F2",
         11,
         15,
-        78,
         10,
       );
       pushWrapped(
@@ -376,18 +603,17 @@ function buildPdfLayoutLines(input: AuditReportInput): PdfLineSpec[] {
         "F1",
         9,
         13,
-        90,
       );
-      pushWrapped(`Location: ${location}`, "F3", 8.5, 12.5, 92);
-      pushWrapped(finding.description, "F1", 9.5, 13.5, 88, 2);
+      pushWrapped(`Location: ${location}`, "F3", 8.5, 12.5);
+      pushWrapped(finding.description, "F1", 9.5, 13.5, 2);
 
       if (finding.evidenceRedacted) {
-        pushWrapped("Evidence (Redacted):", "F2", 9, 12.5, 90, 3);
-        pushWrapped(finding.evidenceRedacted, "F3", 8.5, 12, 90);
+        pushWrapped("Evidence (Redacted):", "F2", 9, 12.5, 3);
+        pushWrapped(finding.evidenceRedacted, "F3", 8.5, 12);
       }
 
-      pushWrapped("Remediation:", "F2", 9, 12.5, 90, 3);
-      pushWrapped(finding.remediation, "F1", 9.5, 13.5, 88);
+      pushWrapped("Remediation:", "F2", 9, 12.5, 3);
+      pushWrapped(finding.remediation, "F1", 9.5, 13.5);
     });
   }
 

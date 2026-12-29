@@ -192,7 +192,8 @@ export async function listFindingsByAuditRunForUser(
        END ASC,
        f.file_path ASC,
        f.line_number ASC NULLS LAST,
-       f.created_at ASC`,
+       f.created_at ASC,
+       f.id ASC`,
     [auditRunId, userId],
   );
   return result.rows.map(toFindingRecord);
