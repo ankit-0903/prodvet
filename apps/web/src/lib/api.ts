@@ -306,3 +306,51 @@ export async function updateFindingStatus(
   const data = (await response.json()) as { finding: FindingItem };
   return data.finding;
 }
+
+export type AuditReportFormat = "markdown" | "pdf";
+
+function extractDownloadFilename(disposition: string | null, fallback: string): string {
+  if (!disposition) {
+    return fallback;
+  }
+  const match = /filename="([^"]+)"/i.exec(disposition);
+  return match?.[1] ?? fallback;
+}
+
+/**
+ * Download a formatted Markdown or PDF security audit report for a completed scan.
+ */
+export async function downloadScanReport(
+  auditId: string,
+  format: AuditReportFormat,
+): Promise<void> {
+  const response = await fetch(
+    `${API_BASE_URL}/api/scans/${encodeURIComponent(auditId)}/report?format=${encodeURIComponent(format)}`,
+    {
+      method: "GET",
+      credentials: "include",
+    },
+  );
+  if (!response.ok) {
+    throw await parseError(response);
+  }
+
+  const blob = await response.blob();
+  const ext = format === "pdf" ? "pdf" : "md";
+  const filename = extractDownloadFilename(
+    response.headers.get("Content-Disposition"),
+    `prodvet-report-${auditId.slice(0, 8)}.${ext}`,
+  );
+
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const link = document.createElement("a");
+    link.href = objectUrl;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
