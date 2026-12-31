@@ -159,6 +159,7 @@ function CompareRepositoryAuditsContent() {
   const [comparison, setComparison] = useState<AuditComparisonResponse | null>(null);
 
   const [loadingInitial, setLoadingInitial] = useState(true);
+  const [resolvingPair, setResolvingPair] = useState(false);
   const [comparing, setComparing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [compareError, setCompareError] = useState<string | null>(null);
@@ -172,11 +173,33 @@ function CompareRepositoryAuditsContent() {
     [historyAudits, extraAudits],
   );
 
+  const activeComparison = useMemo(
+    () =>
+      comparison &&
+      comparison.baseAudit.id === baseId &&
+      comparison.headAudit.id === headId
+        ? comparison
+        : null,
+    [comparison, baseId, headId],
+  );
+
+  const hasUnresolvedQueryId = useMemo(() => {
+    const known = new Set(completedAudits.map((a) => a.id));
+    return [queryBase, queryHead].some(
+      (id) => typeof id === "string" && id.length > 0 && !known.has(id),
+    );
+  }, [completedAudits, queryBase, queryHead]);
+
   const runCompare = useCallback(
     async (repoId: string, nextBaseId: string, nextHeadId: string) => {
       const seq = ++compareReqSeqRef.current;
       setComparing(true);
       setCompareError(null);
+      setComparison((prev) =>
+        prev && prev.baseAudit.id === nextBaseId && prev.headAudit.id === nextHeadId
+          ? prev
+          : null,
+      );
       try {
         const result = await compareRepositoryAudits(repoId, nextBaseId, nextHeadId);
         if (compareReqSeqRef.current !== seq || activeRepoRef.current !== repoId) {
@@ -278,7 +301,7 @@ function CompareRepositoryAuditsContent() {
       const knownIds = new Set(
         mergeCompletedAudits(historyAudits, currentExtras).map((a) => a.id),
       );
-      const missingRequested = [queryBase, queryHead].filter(
+      const missingRequested = Array.from(new Set([queryBase, queryHead])).filter(
         (id): id is string =>
           typeof id === "string" && id.length > 0 && !knownIds.has(id),
       );
@@ -286,6 +309,7 @@ function CompareRepositoryAuditsContent() {
       let mergedCompleted = mergeCompletedAudits(historyAudits, currentExtras);
 
       if (missingRequested.length > 0) {
+        setResolvingPair(true);
         const fetchedAudits: AuditRunItem[] = [];
         try {
           for (const requestedId of missingRequested) {
@@ -323,6 +347,10 @@ function CompareRepositoryAuditsContent() {
           );
           setComparison(null);
           return;
+        } finally {
+          if (pairSeqRef.current === seq && activeRepoRef.current === requestedRepoId) {
+            setResolvingPair(false);
+          }
         }
 
         if (fetchedAudits.length > 0) {
@@ -336,6 +364,8 @@ function CompareRepositoryAuditsContent() {
           setExtraAudits(nextExtras);
           mergedCompleted = mergeCompletedAudits(historyAudits, nextExtras);
         }
+      } else {
+        setResolvingPair(false);
       }
 
       const pair = pickPairFromCompleted(mergedCompleted, queryBase, queryHead);
@@ -383,17 +413,19 @@ function CompareRepositoryAuditsContent() {
   );
 
   const filteredResolved = useMemo(
-    () => (comparison ? comparison.resolved.filter(matchesFilter) : []),
-    [comparison, matchesFilter],
+    () => (activeComparison ? activeComparison.resolved.filter(matchesFilter) : []),
+    [activeComparison, matchesFilter],
   );
   const filteredNew = useMemo(
-    () => (comparison ? comparison.new.filter(matchesFilter) : []),
-    [comparison, matchesFilter],
+    () => (activeComparison ? activeComparison.new.filter(matchesFilter) : []),
+    [activeComparison, matchesFilter],
   );
   const filteredUnchanged = useMemo(
     () =>
-      comparison ? comparison.unchanged.filter((pair) => matchesFilter(pair.head)) : [],
-    [comparison, matchesFilter],
+      activeComparison
+        ? activeComparison.unchanged.filter((pair) => matchesFilter(pair.head))
+        : [],
+    [activeComparison, matchesFilter],
   );
 
   if (loadingInitial) {
@@ -447,6 +479,14 @@ function CompareRepositoryAuditsContent() {
     );
   }
 
+  if (
+    (resolvingPair || hasUnresolvedQueryId) &&
+    completedAudits.length < 2 &&
+    !compareError
+  ) {
+    return <ComparePageSkeleton />;
+  }
+
   if (completedAudits.length < 2) {
     const singleAudit = completedAudits[0] ?? null;
     return (
@@ -493,9 +533,9 @@ function CompareRepositoryAuditsContent() {
     );
   }
 
-  const summary = comparison?.summary;
-  const baseAudit = comparison?.baseAudit;
-  const headAudit = comparison?.headAudit;
+  const summary = activeComparison?.summary;
+  const baseAudit = activeComparison?.baseAudit;
+  const headAudit = activeComparison?.headAudit;
   const verdictDirectionMeta = summary
     ? DIRECTION_BADGE[summary.verdictTransition.direction]
     : null;
@@ -790,13 +830,16 @@ function CompareRepositoryAuditsContent() {
                   [
                     {
                       id: "all",
-                      label: `All (${comparison.resolved.length + comparison.new.length + comparison.unchanged.length})`,
+                      label: `All (${(activeComparison?.resolved.length ?? 0) + (activeComparison?.new.length ?? 0) + (activeComparison?.unchanged.length ?? 0)})`,
                     },
-                    { id: "resolved", label: `Resolved (${comparison.resolved.length})` },
-                    { id: "new", label: `New (${comparison.new.length})` },
+                    {
+                      id: "resolved",
+                      label: `Resolved (${activeComparison?.resolved.length ?? 0})`,
+                    },
+                    { id: "new", label: `New (${activeComparison?.new.length ?? 0})` },
                     {
                       id: "unchanged",
-                      label: `Unchanged (${comparison.unchanged.length})`,
+                      label: `Unchanged (${activeComparison?.unchanged.length ?? 0})`,
                     },
                   ] as const
                 ).map((tab) => (
