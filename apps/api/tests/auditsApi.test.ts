@@ -290,7 +290,7 @@ function createInMemoryAuditDb() {
     },
   };
 
-  return { db, auditRuns, auditLogs };
+  return { db, repositories, auditRuns, findings, auditLogs };
 }
 
 async function getCsrfContext(app: ReturnType<typeof createApp>, sessionCookie?: string) {
@@ -588,5 +588,168 @@ describe("Audits API routes", () => {
     expect(pdfBuffer.subarray(0, 8).toString("ascii")).toBe("%PDF-1.4");
     expect(pdfBuffer.toString("latin1").endsWith("%%EOF\n")).toBe(true);
     expect(auditLogs).toEqual(["report.exported", "report.exported"]);
+  });
+
+  it("compares two completed audits for a repo while enforcing auth, same-repo, status, and tenant checks", async () => {
+    const env = createTestEnv();
+    const { db, repositories, auditRuns, findings, auditLogs } = createInMemoryAuditDb();
+    const queue = createMemoryQueue();
+    const app = createApp(env, { db, auditQueue: queue });
+
+    expect(
+      (
+        await request(app).get(
+          "/api/repositories/repo-user-a/compare?base=audit-a-1&head=audit-a-2",
+        )
+      ).status,
+    ).toBe(401);
+
+    const jwt = signSessionToken(
+      { id: "user-a", githubId: 101, username: "ankit-0903" },
+      env.JWT_SECRET,
+    );
+    const sessionCookie = `${SESSION_COOKIE_NAME}=${jwt}`;
+
+    // Missing query parameters -> 400
+    expect(
+      (
+        await request(app)
+          .get("/api/repositories/repo-user-a/compare?base=audit-a-1")
+          .set("Cookie", sessionCookie)
+      ).status,
+    ).toBe(400);
+
+    // Cross-tenant repository and cross-tenant audit IDs -> 404
+    expect(
+      (
+        await request(app)
+          .get("/api/repositories/repo-user-b/compare?base=audit-b-1&head=audit-b-1")
+          .set("Cookie", sessionCookie)
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await request(app)
+          .get("/api/repositories/repo-user-a/compare?base=audit-a-1&head=audit-b-1")
+          .set("Cookie", sessionCookie)
+      ).status,
+    ).toBe(404);
+
+    // Second repository owned by user-a to verify same-repo mismatch check -> 400
+    repositories.push({
+      id: "repo-user-a-2",
+      user_id: "user-a",
+      github_repo_url: "https://github.com/ankit-0903/other-app",
+      owner: "ankit-0903",
+      name: "other-app",
+      default_branch: "main",
+      created_at: new Date(),
+    });
+    auditRuns.push({
+      id: "audit-a2-1",
+      repository_id: "repo-user-a-2",
+      triggered_by: "user-a",
+      commit_sha: "999aaaa",
+      status: "completed",
+      risk_score: 0,
+      verdict: "production_ready",
+      summary: "Clean",
+      started_at: new Date(),
+      completed_at: new Date(),
+      created_at: new Date(),
+    });
+
+    const mismatchRes = await request(app)
+      .get("/api/repositories/repo-user-a/compare?base=audit-a-1&head=audit-a2-1")
+      .set("Cookie", sessionCookie);
+    expect(mismatchRes.status).toBe(400);
+    expect(mismatchRes.body.error).toBe("audit_repository_mismatch");
+
+    // Incomplete audit -> 409
+    auditRuns.push({
+      id: "audit-a-running",
+      repository_id: "repo-user-a",
+      triggered_by: "user-a",
+      commit_sha: null,
+      status: "running",
+      risk_score: null,
+      verdict: null,
+      summary: null,
+      started_at: new Date(),
+      completed_at: null,
+      created_at: new Date(),
+    });
+    const incompleteRes = await request(app)
+      .get("/api/repositories/repo-user-a/compare?base=audit-a-1&head=audit-a-running")
+      .set("Cookie", sessionCookie);
+    expect(incompleteRes.status).toBe(409);
+    expect(incompleteRes.body.error).toBe("audit_not_completed");
+
+    // Completed head scan where PY_SQLI is resolved, CFG_DEBUG stays unchanged, and NEW_AUTH is introduced
+    const later = new Date(Date.now() + 60_000);
+    auditRuns.push({
+      id: "audit-a-2",
+      repository_id: "repo-user-a",
+      triggered_by: "user-a",
+      commit_sha: "xyz7890",
+      status: "completed",
+      risk_score: 26,
+      verdict: "fix_required",
+      summary: "1 fixed, 1 new",
+      started_at: later,
+      completed_at: later,
+      created_at: later,
+    });
+    findings.push(
+      {
+        id: "finding-a2-unchanged",
+        audit_run_id: "audit-a-2",
+        rule_id: "CFG_DEBUG",
+        category: "config",
+        severity: "medium",
+        title: "DEBUG=True enabled",
+        description: "Debug enabled",
+        file_path: "app/settings.py",
+        line_number: 6,
+        evidence_redacted: "DEBUG = True",
+        remediation: "Disable debug mode in prod",
+        status: "open",
+        created_at: later,
+      },
+      {
+        id: "finding-a2-new",
+        audit_run_id: "audit-a-2",
+        rule_id: "AUTH_NO_MIDDLEWARE",
+        category: "auth",
+        severity: "high",
+        title: "Missing auth check",
+        description: "Route handler has no auth guard",
+        file_path: "src/routes.ts",
+        line_number: 18,
+        evidence_redacted: "router.post('/admin', ...)",
+        remediation: "Require session middleware",
+        status: "open",
+        created_at: later,
+      },
+    );
+
+    const compareRes = await request(app)
+      .get("/api/repositories/repo-user-a/compare?base=audit-a-1&head=audit-a-2")
+      .set("Cookie", sessionCookie);
+
+    expect(compareRes.status).toBe(200);
+    expect(compareRes.body.summary.riskScoreDelta).toBe(-39);
+    expect(compareRes.body.summary.resolvedCount).toBe(1);
+    expect(compareRes.body.summary.newCount).toBe(1);
+    expect(compareRes.body.summary.unchangedCount).toBe(1);
+    expect(compareRes.body.resolved.map((f: { ruleId: string }) => f.ruleId)).toEqual([
+      "PY_SQLI",
+    ]);
+    expect(compareRes.body.new.map((f: { ruleId: string }) => f.ruleId)).toEqual([
+      "AUTH_NO_MIDDLEWARE",
+    ]);
+    expect(compareRes.body.unchanged[0].base.lineNumber).toBe(4);
+    expect(compareRes.body.unchanged[0].head.lineNumber).toBe(6);
+    expect(auditLogs).toContain("audit.compared");
   });
 });
