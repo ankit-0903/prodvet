@@ -107,16 +107,12 @@ function pickPairFromCompleted(
   const resolvedHeadIdx = headIndex !== -1 ? headIndex : 0;
   const validHead = completedAudits[resolvedHeadIdx]!.id;
 
-  let validBase: string | undefined;
+  let validBase = "";
   if (requestedBase) {
     validBase = requestedBase;
   } else {
     // History is newest-first, so the next index is the next older completed scan.
-    const nextOlder = completedAudits[resolvedHeadIdx + 1];
-    validBase =
-      nextOlder?.id ??
-      completedAudits.find((a) => a.id !== validHead)?.id ??
-      completedAudits[1]!.id;
+    validBase = completedAudits[resolvedHeadIdx + 1]?.id ?? "";
   }
 
   return { baseId: validBase, headId: validHead };
@@ -163,6 +159,7 @@ function CompareRepositoryAuditsContent() {
   const [comparing, setComparing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [compareError, setCompareError] = useState<string | null>(null);
+  const [selectionNotice, setSelectionNotice] = useState<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<DiffTab>("all");
   const [severityFilter, setSeverityFilter] = useState<"all" | FindingSeverity>("all");
@@ -237,9 +234,14 @@ function CompareRepositoryAuditsContent() {
     }
 
     const seq = ++loadSeqRef.current;
+    pairSeqRef.current += 1;
+    compareReqSeqRef.current += 1;
     setLoadingInitial(true);
+    setResolvingPair(false);
+    setComparing(false);
     setLoadError(null);
     setCompareError(null);
+    setSelectionNotice(null);
     setRepoLoaded(false);
     extraAuditsRef.current = [];
     setExtraAudits([]);
@@ -295,6 +297,11 @@ function CompareRepositoryAuditsContent() {
 
     const requestedRepoId = repositoryId;
     const seq = ++pairSeqRef.current;
+    // Supersede any in-flight comparison request tied to a previous URL/pair generation.
+    compareReqSeqRef.current += 1;
+    setComparing(false);
+    setCompareError(null);
+    setSelectionNotice(null);
 
     const resolveAndCompare = async () => {
       const currentExtras = extraAuditsRef.current;
@@ -378,6 +385,15 @@ function CompareRepositoryAuditsContent() {
 
       setBaseId(pair.baseId);
       setHeadId(pair.headId);
+
+      if (!pair.baseId) {
+        setComparison(null);
+        setSelectionNotice(
+          "No earlier completed scan is available before the selected scan in loaded history. Choose a Before (Base) scan below to compare.",
+        );
+        return;
+      }
+
       await runCompare(requestedRepoId, pair.baseId, pair.headId);
     };
 
@@ -385,12 +401,15 @@ function CompareRepositoryAuditsContent() {
   }, [repoLoaded, user, repositoryId, historyAudits, queryBase, queryHead, runCompare]);
 
   function handleSelectPair(nextBaseId: string, nextHeadId: string) {
-    const paramsStr = new URLSearchParams({
-      base: nextBaseId,
-      head: nextHeadId,
-    }).toString();
+    const query = new URLSearchParams();
+    if (nextBaseId) {
+      query.set("base", nextBaseId);
+    }
+    if (nextHeadId) {
+      query.set("head", nextHeadId);
+    }
     router.replace(
-      `/repositories/${encodeURIComponent(repositoryId)}/compare?${paramsStr}`,
+      `/repositories/${encodeURIComponent(repositoryId)}/compare?${query.toString()}`,
     );
   }
 
@@ -624,6 +643,9 @@ function CompareRepositoryAuditsContent() {
               onChange={(e) => handleSelectPair(e.target.value, headId)}
               className="mt-2 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none disabled:opacity-60"
             >
+              <option value="" disabled>
+                Select an earlier Before (Base) scan...
+              </option>
               {completedAudits.map((audit) => (
                 <option key={audit.id} value={audit.id}>
                   {formatAuditOptionLabel(audit)}
@@ -690,6 +712,14 @@ function CompareRepositoryAuditsContent() {
         {compareError ? (
           <p className="text-xs text-rose-400" role="alert">
             {compareError}
+          </p>
+        ) : null}
+        {selectionNotice ? (
+          <p
+            className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200"
+            role="status"
+          >
+            {selectionNotice}
           </p>
         ) : null}
       </section>
