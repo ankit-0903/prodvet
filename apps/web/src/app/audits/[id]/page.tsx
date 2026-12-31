@@ -5,12 +5,14 @@ import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ApiError,
+  downloadScanReport,
   fetchCurrentUser,
   fetchScanDetail,
   getGitHubLoginUrl,
   triggerRepositoryScan,
   updateFindingStatus,
   type AuditDetailResponse,
+  type AuditReportFormat,
   type FindingCategory,
   type FindingSeverity,
   type FindingStatus,
@@ -58,6 +60,8 @@ export default function AuditDetailPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [rerunning, setRerunning] = useState(false);
   const [rerunError, setRerunError] = useState<string | null>(null);
+  const [exportingFormat, setExportingFormat] = useState<AuditReportFormat | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
 
   const [severityFilter, setSeverityFilter] = useState<"all" | FindingSeverity>("all");
   const [categoryFilter, setCategoryFilter] = useState<"all" | FindingCategory>("all");
@@ -159,6 +163,32 @@ export default function AuditDetailPage() {
       );
     } finally {
       setRerunning(false);
+    }
+  }
+
+  async function handleExportReport(format: AuditReportFormat) {
+    if (!detail || detail.auditRun.status !== "completed") {
+      return;
+    }
+    const requestedId = detail.auditRun.id;
+    setExportError(null);
+    setExportingFormat(format);
+    try {
+      await downloadScanReport(requestedId, format);
+    } catch (err) {
+      if (activeAuditIdRef.current !== requestedId) {
+        return;
+      }
+      if (err instanceof ApiError && err.status === 401) {
+        setUser(null);
+        setDetail(null);
+        return;
+      }
+      setExportError(
+        err instanceof ApiError ? err.message : "Failed to export audit report.",
+      );
+    } finally {
+      setExportingFormat(null);
     }
   }
 
@@ -330,7 +360,27 @@ export default function AuditDetailPage() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
+            {auditRun.status === "completed" ? (
+              <>
+                <button
+                  type="button"
+                  disabled={exportingFormat !== null}
+                  onClick={() => void handleExportReport("markdown")}
+                  className="rounded-lg border border-slate-700 bg-slate-900 px-3.5 py-2 text-xs font-medium text-slate-200 transition hover:border-emerald-500/60 hover:text-emerald-300 disabled:opacity-50"
+                >
+                  {exportingFormat === "markdown" ? "Exporting..." : "Export Markdown"}
+                </button>
+                <button
+                  type="button"
+                  disabled={exportingFormat !== null}
+                  onClick={() => void handleExportReport("pdf")}
+                  className="rounded-lg border border-slate-700 bg-slate-900 px-3.5 py-2 text-xs font-medium text-slate-200 transition hover:border-emerald-500/60 hover:text-emerald-300 disabled:opacity-50"
+                >
+                  {exportingFormat === "pdf" ? "Exporting..." : "Export PDF"}
+                </button>
+              </>
+            ) : null}
             <button
               type="button"
               onClick={() => void loadAudit(false)}
@@ -352,6 +402,11 @@ export default function AuditDetailPage() {
         {rerunError ? (
           <p className="text-xs text-rose-400" role="alert">
             {rerunError}
+          </p>
+        ) : null}
+        {exportError ? (
+          <p className="text-xs text-rose-400" role="alert">
+            {exportError}
           </p>
         ) : null}
       </section>

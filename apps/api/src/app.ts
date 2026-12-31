@@ -36,6 +36,7 @@ export function createApp(env: Env = loadEnv(), deps: AppDeps = {}) {
     cors({
       origin: env.CORS_ORIGIN,
       credentials: true,
+      exposedHeaders: ["Content-Disposition"],
     }),
   );
   app.use(cookieParser(env.JWT_SECRET));

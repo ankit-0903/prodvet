@@ -494,4 +494,99 @@ describe("Audits API routes", () => {
     expect(failedDetailRes.body.categoryBreakdown).toBeNull();
     expect(failedDetailRes.body.scoreProjection).toBeNull();
   });
+
+  it("exports Markdown and PDF reports with auth, tenant isolation, status guard, and audit logs", async () => {
+    const env = createTestEnv();
+    const { db, auditRuns, auditLogs } = createInMemoryAuditDb();
+    const queue = createMemoryQueue();
+    const app = createApp(env, { db, auditQueue: queue });
+
+    expect((await request(app).get("/api/scans/audit-a-1/report")).status).toBe(401);
+
+    const jwt = signSessionToken(
+      { id: "user-a", githubId: 101, username: "ankit-0903" },
+      env.JWT_SECRET,
+    );
+    const sessionCookie = `${SESSION_COOKIE_NAME}=${jwt}`;
+
+    expect(
+      (await request(app).get("/api/scans/audit-b-1/report").set("Cookie", sessionCookie))
+        .status,
+    ).toBe(404);
+
+    expect(
+      (
+        await request(app)
+          .get("/api/scans/audit-a-1/report?format=docx")
+          .set("Cookie", sessionCookie)
+      ).status,
+    ).toBe(400);
+
+    auditRuns.unshift({
+      id: "audit-queued-1",
+      repository_id: "repo-user-a",
+      triggered_by: "user-a",
+      commit_sha: null,
+      status: "queued",
+      risk_score: null,
+      verdict: null,
+      summary: null,
+      started_at: null,
+      completed_at: null,
+      created_at: new Date(),
+    });
+    expect(
+      (
+        await request(app)
+          .get("/api/scans/audit-queued-1/report?format=pdf")
+          .set("Cookie", sessionCookie)
+      ).status,
+    ).toBe(409);
+
+    const mdRes = await request(app)
+      .get("/api/scans/audit-a-1/report?format=markdown")
+      .set("Cookie", sessionCookie)
+      .set("Origin", "http://localhost:3000");
+    expect(mdRes.status).toBe(200);
+    expect(mdRes.headers["content-type"]).toContain("text/markdown");
+    expect(mdRes.headers["content-disposition"]).toMatch(
+      /attachment; filename="prodvet-ankit-0903-prodvet-audit-a\.md"/,
+    );
+    expect(mdRes.headers["access-control-expose-headers"]?.toLowerCase()).toContain(
+      "content-disposition",
+    );
+    expect(mdRes.headers["access-control-expose-headers"]?.toLowerCase()).toContain(
+      "content-disposition",
+    );
+    expect(mdRes.headers["cache-control"]).toBe("no-store");
+    expect(mdRes.text).toContain("# ProdVet Security Audit Report");
+    expect(mdRes.text).toContain("Dynamic SQL query");
+
+    const pdfRes = await request(app)
+      .get("/api/audits/audit-a-1/report?format=pdf")
+      .set("Cookie", sessionCookie)
+      .set("Origin", "http://localhost:3000")
+      .buffer(true)
+      .parse((res, callback) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
+        res.on("end", () => callback(null, Buffer.concat(chunks)));
+      });
+
+    expect(pdfRes.status).toBe(200);
+    expect(pdfRes.headers["content-type"]).toContain("application/pdf");
+    expect(pdfRes.headers["content-disposition"]).toMatch(
+      /attachment; filename="prodvet-ankit-0903-prodvet-audit-a\.pdf"/,
+    );
+    expect(pdfRes.headers["access-control-expose-headers"]?.toLowerCase()).toContain(
+      "content-disposition",
+    );
+    expect(pdfRes.headers["access-control-expose-headers"]?.toLowerCase()).toContain(
+      "content-disposition",
+    );
+    const pdfBuffer = pdfRes.body as Buffer;
+    expect(pdfBuffer.subarray(0, 8).toString("ascii")).toBe("%PDF-1.4");
+    expect(pdfBuffer.toString("latin1").endsWith("%%EOF\n")).toBe(true);
+    expect(auditLogs).toEqual(["report.exported", "report.exported"]);
+  });
 });
