@@ -156,6 +156,7 @@ function CompareRepositoryAuditsContent() {
 
   const [loadingInitial, setLoadingInitial] = useState(true);
   const [resolvingPair, setResolvingPair] = useState(false);
+  const [pairResolved, setPairResolved] = useState(false);
   const [comparing, setComparing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [compareError, setCompareError] = useState<string | null>(null);
@@ -172,12 +173,13 @@ function CompareRepositoryAuditsContent() {
 
   const activeComparison = useMemo(
     () =>
+      pairResolved &&
       comparison &&
       comparison.baseAudit.id === baseId &&
       comparison.headAudit.id === headId
         ? comparison
         : null,
-    [comparison, baseId, headId],
+    [pairResolved, comparison, baseId, headId],
   );
 
   const hasUnresolvedQueryId = useMemo(() => {
@@ -238,6 +240,7 @@ function CompareRepositoryAuditsContent() {
     compareReqSeqRef.current += 1;
     setLoadingInitial(true);
     setResolvingPair(false);
+    setPairResolved(false);
     setComparing(false);
     setLoadError(null);
     setCompareError(null);
@@ -299,6 +302,7 @@ function CompareRepositoryAuditsContent() {
     const seq = ++pairSeqRef.current;
     // Supersede any in-flight comparison request tied to a previous URL/pair generation.
     compareReqSeqRef.current += 1;
+    setPairResolved(false);
     setComparing(false);
     setCompareError(null);
     setSelectionNotice(null);
@@ -387,6 +391,7 @@ function CompareRepositoryAuditsContent() {
       setHeadId(pair.headId);
 
       if (!pair.baseId) {
+        setPairResolved(false);
         setComparison(null);
         setSelectionNotice(
           "No earlier completed scan is available before the selected scan in loaded history. Choose a Before (Base) scan below to compare.",
@@ -394,6 +399,7 @@ function CompareRepositoryAuditsContent() {
         return;
       }
 
+      setPairResolved(true);
       await runCompare(requestedRepoId, pair.baseId, pair.headId);
     };
 
@@ -611,7 +617,7 @@ function CompareRepositoryAuditsContent() {
           <div className="flex items-center gap-2.5">
             <button
               type="button"
-              disabled={!baseId || !headId || comparing}
+              disabled={!pairResolved || !baseId || !headId || resolvingPair || comparing}
               onClick={() => handleSelectPair(headId, baseId)}
               className="rounded-lg border border-slate-700 bg-slate-900 px-3.5 py-2 text-xs font-medium text-slate-200 transition hover:border-emerald-500/60 hover:text-emerald-300 disabled:opacity-50"
             >
@@ -619,7 +625,7 @@ function CompareRepositoryAuditsContent() {
             </button>
             <button
               type="button"
-              disabled={!baseId || !headId || comparing}
+              disabled={!pairResolved || !baseId || !headId || resolvingPair || comparing}
               onClick={() => void runCompare(repositoryId, baseId, headId)}
               className="rounded-lg border border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-200 transition hover:border-slate-500 hover:text-white disabled:opacity-50"
             >
