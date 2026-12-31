@@ -7,6 +7,7 @@ import {
   ApiError,
   compareRepositoryAudits,
   fetchCurrentUser,
+  fetchScanDetail,
   getGitHubLoginUrl,
   listRepositoryAudits,
   type AuditComparisonResponse,
@@ -28,6 +29,13 @@ import {
 type DiffTab = "all" | "resolved" | "new" | "unchanged";
 
 const ALL_SEVERITIES: readonly FindingSeverity[] = ["critical", "high", "medium", "low"];
+
+const SEVERITY_RANK: Record<FindingSeverity, number> = {
+  low: 0,
+  medium: 1,
+  high: 2,
+  critical: 3,
+};
 
 const DIRECTION_BADGE: Record<
   ComparisonDirection,
@@ -60,7 +68,31 @@ function formatAuditOptionLabel(audit: AuditRunItem): string {
   return `${formatTimestamp(audit.completedAt ?? audit.createdAt)} · ${sha} · ${score}`;
 }
 
-function pickInitialPair(
+function sortAuditsNewestFirst(audits: readonly AuditRunItem[]): AuditRunItem[] {
+  return [...audits].sort(
+    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+  );
+}
+
+function mergeCompletedAudits(
+  historyAudits: readonly AuditRunItem[],
+  extraAudits: readonly AuditRunItem[],
+): AuditRunItem[] {
+  const byId = new Map<string, AuditRunItem>();
+  for (const audit of historyAudits) {
+    if (audit.status === "completed") {
+      byId.set(audit.id, audit);
+    }
+  }
+  for (const audit of extraAudits) {
+    if (audit.status === "completed" && !byId.has(audit.id)) {
+      byId.set(audit.id, audit);
+    }
+  }
+  return sortAuditsNewestFirst(Array.from(byId.values()));
+}
+
+function pickPairFromCompleted(
   completedAudits: readonly AuditRunItem[],
   requestedBase: string | null,
   requestedHead: string | null,
@@ -69,16 +101,22 @@ function pickInitialPair(
     return null;
   }
 
-  const ids = new Set(completedAudits.map((a) => a.id));
-  const validHead =
-    requestedHead && ids.has(requestedHead) ? requestedHead : completedAudits[0]!.id;
+  const headIndex = requestedHead
+    ? completedAudits.findIndex((a) => a.id === requestedHead)
+    : 0;
+  const resolvedHeadIdx = headIndex !== -1 ? headIndex : 0;
+  const validHead = completedAudits[resolvedHeadIdx]!.id;
 
   let validBase: string | undefined;
-  if (requestedBase && ids.has(requestedBase)) {
+  if (requestedBase) {
     validBase = requestedBase;
   } else {
+    // History is newest-first, so the next index is the next older completed scan.
+    const nextOlder = completedAudits[resolvedHeadIdx + 1];
     validBase =
-      completedAudits.find((a) => a.id !== validHead)?.id ?? completedAudits[1]!.id;
+      nextOlder?.id ??
+      completedAudits.find((a) => a.id !== validHead)?.id ??
+      completedAudits[1]!.id;
   }
 
   return { baseId: validBase, headId: validHead };
@@ -105,11 +143,17 @@ function CompareRepositoryAuditsContent() {
 
   const activeRepoRef = useRef(repositoryId);
   activeRepoRef.current = repositoryId;
+  const loadSeqRef = useRef(0);
+  const pairSeqRef = useRef(0);
   const compareReqSeqRef = useRef(0);
 
   const [user, setUser] = useState<UserProfile | null>(null);
   const [repository, setRepository] = useState<RepositoryItem | null>(null);
-  const [completedAudits, setCompletedAudits] = useState<AuditRunItem[]>([]);
+  const [historyAudits, setHistoryAudits] = useState<AuditRunItem[]>([]);
+  const [extraAudits, setExtraAudits] = useState<AuditRunItem[]>([]);
+  const extraAuditsRef = useRef<AuditRunItem[]>([]);
+  extraAuditsRef.current = extraAudits;
+  const [repoLoaded, setRepoLoaded] = useState(false);
   const [baseId, setBaseId] = useState<string>("");
   const [headId, setHeadId] = useState<string>("");
   const [comparison, setComparison] = useState<AuditComparisonResponse | null>(null);
@@ -122,6 +166,11 @@ function CompareRepositoryAuditsContent() {
   const [activeTab, setActiveTab] = useState<DiffTab>("all");
   const [severityFilter, setSeverityFilter] = useState<"all" | FindingSeverity>("all");
   const [searchQuery, setSearchQuery] = useState("");
+
+  const completedAudits = useMemo(
+    () => mergeCompletedAudits(historyAudits, extraAudits),
+    [historyAudits, extraAudits],
+  );
 
   const runCompare = useCallback(
     async (repoId: string, nextBaseId: string, nextHeadId: string) => {
@@ -156,7 +205,7 @@ function CompareRepositoryAuditsContent() {
     [],
   );
 
-  const loadInitial = useCallback(async () => {
+  const loadRepoHistory = useCallback(async () => {
     const requestedRepoId = repositoryId;
     if (!requestedRepoId) {
       setLoadError("Invalid repository identifier.");
@@ -164,45 +213,37 @@ function CompareRepositoryAuditsContent() {
       return;
     }
 
+    const seq = ++loadSeqRef.current;
     setLoadingInitial(true);
     setLoadError(null);
     setCompareError(null);
+    setRepoLoaded(false);
+    extraAuditsRef.current = [];
+    setExtraAudits([]);
 
     try {
       const currentUser = await fetchCurrentUser();
-      if (activeRepoRef.current !== requestedRepoId) {
+      if (loadSeqRef.current !== seq || activeRepoRef.current !== requestedRepoId) {
         return;
       }
       setUser(currentUser);
       if (!currentUser) {
         setRepository(null);
-        setCompletedAudits([]);
+        setHistoryAudits([]);
         setComparison(null);
         return;
       }
 
       const history = await listRepositoryAudits(requestedRepoId, 50);
-      if (activeRepoRef.current !== requestedRepoId) {
+      if (loadSeqRef.current !== seq || activeRepoRef.current !== requestedRepoId) {
         return;
       }
 
-      const completed = history.audits.filter((audit) => audit.status === "completed");
       setRepository(history.repository);
-      setCompletedAudits(completed);
-
-      const pair = pickInitialPair(completed, queryBase, queryHead);
-      if (!pair) {
-        setBaseId("");
-        setHeadId("");
-        setComparison(null);
-        return;
-      }
-
-      setBaseId(pair.baseId);
-      setHeadId(pair.headId);
-      await runCompare(requestedRepoId, pair.baseId, pair.headId);
+      setHistoryAudits(history.audits);
+      setRepoLoaded(true);
     } catch (err) {
-      if (activeRepoRef.current !== requestedRepoId) {
+      if (loadSeqRef.current !== seq || activeRepoRef.current !== requestedRepoId) {
         return;
       }
       if (err instanceof ApiError && err.status === 401) {
@@ -214,19 +255,106 @@ function CompareRepositoryAuditsContent() {
         err instanceof Error ? err.message : "Unable to load repository scan comparison.",
       );
     } finally {
-      if (activeRepoRef.current === requestedRepoId) {
+      if (loadSeqRef.current === seq && activeRepoRef.current === requestedRepoId) {
         setLoadingInitial(false);
       }
     }
-  }, [repositoryId, queryBase, queryHead, runCompare]);
+  }, [repositoryId]);
 
   useEffect(() => {
-    void loadInitial();
-  }, [loadInitial]);
+    void loadRepoHistory();
+  }, [loadRepoHistory]);
+
+  useEffect(() => {
+    if (!repoLoaded || !user || !repositoryId) {
+      return;
+    }
+
+    const requestedRepoId = repositoryId;
+    const seq = ++pairSeqRef.current;
+
+    const resolveAndCompare = async () => {
+      const currentExtras = extraAuditsRef.current;
+      const knownIds = new Set(
+        mergeCompletedAudits(historyAudits, currentExtras).map((a) => a.id),
+      );
+      const missingRequested = [queryBase, queryHead].filter(
+        (id): id is string =>
+          typeof id === "string" && id.length > 0 && !knownIds.has(id),
+      );
+
+      let mergedCompleted = mergeCompletedAudits(historyAudits, currentExtras);
+
+      if (missingRequested.length > 0) {
+        const fetchedAudits: AuditRunItem[] = [];
+        try {
+          for (const requestedId of missingRequested) {
+            const detail = await fetchScanDetail(requestedId);
+            if (pairSeqRef.current !== seq || activeRepoRef.current !== requestedRepoId) {
+              return;
+            }
+            if (detail.auditRun.repositoryId !== requestedRepoId) {
+              setCompareError("Requested audit run does not belong to this repository.");
+              setComparison(null);
+              return;
+            }
+            if (detail.auditRun.status !== "completed") {
+              setCompareError(
+                "Audit comparison is only available after both requested runs complete.",
+              );
+              setComparison(null);
+              return;
+            }
+            fetchedAudits.push(detail.auditRun);
+          }
+        } catch (err) {
+          if (pairSeqRef.current !== seq || activeRepoRef.current !== requestedRepoId) {
+            return;
+          }
+          if (err instanceof ApiError && err.status === 401) {
+            setUser(null);
+            setComparison(null);
+            return;
+          }
+          setCompareError(
+            err instanceof Error
+              ? err.message
+              : "Requested audit run could not be loaded for comparison.",
+          );
+          setComparison(null);
+          return;
+        }
+
+        if (fetchedAudits.length > 0) {
+          const nextExtras = [...currentExtras];
+          for (const item of fetchedAudits) {
+            if (!nextExtras.some((existing) => existing.id === item.id)) {
+              nextExtras.push(item);
+            }
+          }
+          extraAuditsRef.current = nextExtras;
+          setExtraAudits(nextExtras);
+          mergedCompleted = mergeCompletedAudits(historyAudits, nextExtras);
+        }
+      }
+
+      const pair = pickPairFromCompleted(mergedCompleted, queryBase, queryHead);
+      if (!pair) {
+        setBaseId("");
+        setHeadId("");
+        setComparison(null);
+        return;
+      }
+
+      setBaseId(pair.baseId);
+      setHeadId(pair.headId);
+      await runCompare(requestedRepoId, pair.baseId, pair.headId);
+    };
+
+    void resolveAndCompare();
+  }, [repoLoaded, user, repositoryId, historyAudits, queryBase, queryHead, runCompare]);
 
   function handleSelectPair(nextBaseId: string, nextHeadId: string) {
-    setBaseId(nextBaseId);
-    setHeadId(nextHeadId);
     const paramsStr = new URLSearchParams({
       base: nextBaseId,
       head: nextHeadId,
@@ -234,7 +362,6 @@ function CompareRepositoryAuditsContent() {
     router.replace(
       `/repositories/${encodeURIComponent(repositoryId)}/compare?${paramsStr}`,
     );
-    void runCompare(repositoryId, nextBaseId, nextHeadId);
   }
 
   const matchesFilter = useCallback(
@@ -289,7 +416,7 @@ function CompareRepositoryAuditsContent() {
           <p className="mt-2 text-sm text-rose-300/90">{loadError}</p>
           <button
             type="button"
-            onClick={() => void loadInitial()}
+            onClick={() => void loadRepoHistory()}
             className="mt-4 rounded-lg bg-rose-500/20 px-4 py-2 text-xs font-medium text-rose-100 transition hover:bg-rose-500/30"
           >
             Retry
@@ -335,10 +462,16 @@ function CompareRepositoryAuditsContent() {
             {repository ? `${repository.owner}/${repository.name}` : "Repository"} —
             Before vs. After Comparison
           </h1>
-          <p className="mt-3 text-sm text-slate-300">
-            At least two completed security scans are required to compare findings and
-            Fix-or-Rebuild scores across commits.
-          </p>
+          {compareError ? (
+            <p className="mt-3 text-sm text-rose-300" role="alert">
+              {compareError}
+            </p>
+          ) : (
+            <p className="mt-3 text-sm text-slate-300">
+              At least two completed security scans are required to compare findings and
+              Fix-or-Rebuild scores across commits.
+            </p>
+          )}
           <div className="mt-6 flex flex-wrap gap-3">
             <Link
               href="/dashboard"
@@ -348,7 +481,7 @@ function CompareRepositoryAuditsContent() {
             </Link>
             {singleAudit ? (
               <Link
-                href={`/audits/${singleAudit.id}`}
+                href={`/audits/${encodeURIComponent(singleAudit.id)}`}
                 className="rounded-lg border border-slate-700 px-4 py-2 text-xs font-medium text-slate-200 transition hover:border-slate-500"
               >
                 View Latest Audit Report →
@@ -390,13 +523,13 @@ function CompareRepositoryAuditsContent() {
           {baseId && headId ? (
             <div className="flex flex-wrap items-center gap-2 text-xs">
               <Link
-                href={`/audits/${baseId}`}
+                href={`/audits/${encodeURIComponent(baseId)}`}
                 className="rounded-md border border-slate-700 px-2.5 py-1 text-slate-300 transition hover:border-slate-500 hover:text-white"
               >
                 Inspect Before Scan
               </Link>
               <Link
-                href={`/audits/${headId}`}
+                href={`/audits/${encodeURIComponent(headId)}`}
                 className="rounded-md border border-slate-700 px-2.5 py-1 text-slate-300 transition hover:border-slate-500 hover:text-white"
               >
                 Inspect After Scan
@@ -763,19 +896,33 @@ function CompareRepositoryAuditsContent() {
                     No unchanged findings match the current filter.
                   </p>
                 ) : (
-                  filteredUnchanged.map((pair) => (
-                    <ComparisonFindingCard
-                      key={`unchanged-${pair.base.id}-${pair.head.id}`}
-                      finding={pair.head}
-                      badgeLabel="UNCHANGED"
-                      badgeClass="border-slate-600 bg-slate-800 text-slate-300"
-                      lineShiftNote={
-                        pair.base.lineNumber !== pair.head.lineNumber
-                          ? `Moved from line ${pair.base.lineNumber ?? "?"} to ${pair.head.lineNumber ?? "?"}`
-                          : undefined
-                      }
-                    />
-                  ))
+                  filteredUnchanged.map((pair) => {
+                    const severityChanged = pair.base.severity !== pair.head.severity;
+                    const severityEscalated =
+                      SEVERITY_RANK[pair.head.severity] >
+                      SEVERITY_RANK[pair.base.severity];
+                    const badgeLabel = severityChanged
+                      ? `SEVERITY ${SEVERITY_META[pair.base.severity].label.toUpperCase()} → ${SEVERITY_META[pair.head.severity].label.toUpperCase()}`
+                      : "UNCHANGED";
+                    const badgeClass = !severityChanged
+                      ? "border-slate-600 bg-slate-800 text-slate-300"
+                      : severityEscalated
+                        ? "border-rose-500/50 bg-rose-500/20 text-rose-200"
+                        : "border-emerald-500/50 bg-emerald-500/20 text-emerald-200";
+                    return (
+                      <ComparisonFindingCard
+                        key={`unchanged-${pair.base.id}-${pair.head.id}`}
+                        finding={pair.head}
+                        badgeLabel={badgeLabel}
+                        badgeClass={badgeClass}
+                        lineShiftNote={
+                          pair.base.lineNumber !== pair.head.lineNumber
+                            ? `Moved from line ${pair.base.lineNumber ?? "?"} to ${pair.head.lineNumber ?? "?"}`
+                            : undefined
+                        }
+                      />
+                    );
+                  })
                 )}
               </div>
             ) : null}
