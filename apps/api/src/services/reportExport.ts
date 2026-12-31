@@ -84,6 +84,25 @@ function escapeMarkdownSingleLine(text: string): string {
 function escapeMarkdownProse(text: string): string {
   const normalized = text.replace(/\r\n?/g, "\n");
   const rawLines = normalized.split("\n");
+  const maxBacktickCloseFrom = new Array<number>(rawLines.length + 1).fill(0);
+  const maxTildeCloseFrom = new Array<number>(rawLines.length + 1).fill(0);
+
+  for (let idx = rawLines.length - 1; idx >= 0; idx -= 1) {
+    let btLen = maxBacktickCloseFrom[idx + 1] ?? 0;
+    let tildeLen = maxTildeCloseFrom[idx + 1] ?? 0;
+    const closeMatch = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(rawLines[idx] ?? "");
+    const closeFence = closeMatch?.[1];
+    if (closeFence) {
+      if (closeFence[0] === "`") {
+        btLen = Math.max(btLen, closeFence.length);
+      } else {
+        tildeLen = Math.max(tildeLen, closeFence.length);
+      }
+    }
+    maxBacktickCloseFrom[idx] = btLen;
+    maxTildeCloseFrom[idx] = tildeLen;
+  }
+
   const out: string[] = [];
 
   for (let i = 0; i < rawLines.length; i += 1) {
@@ -94,8 +113,12 @@ function escapeMarkdownProse(text: string): string {
       const fenceChar = fence[0] ?? "`";
       const infoString = openMatch[3] ?? "";
       const validOpen = fenceChar !== "`" || !infoString.includes("`");
+      const maxAvailable =
+        fenceChar === "`"
+          ? (maxBacktickCloseFrom[i + 1] ?? 0)
+          : (maxTildeCloseFrom[i + 1] ?? 0);
 
-      if (validOpen) {
+      if (validOpen && maxAvailable >= fence.length) {
         let closeIndex = -1;
         for (let j = i + 1; j < rawLines.length; j += 1) {
           const candidate = rawLines[j] ?? "";
@@ -128,7 +151,7 @@ function escapeMarkdownProse(text: string): string {
     out.push(
       line
         .replace(/^([ \t]{0,3})(#{1,6})(?=[ \t]|$)/, "$1\\$2")
-        .replace(/^([ \t]{0,3})>/, "$1\\>"),
+        .replace(/^([ \t]{0,3})([><])/, "$1\\$2"),
     );
   }
 
@@ -369,13 +392,21 @@ const HELVETICA_WIDTHS: Record<string, number> = {
 const HELVETICA_BOLD_WIDTHS: Record<string, number> = {
   ...HELVETICA_WIDTHS,
   "!": 333,
+  '"': 474,
   "#": 556,
   "%": 889,
   "&": 722,
+  "'": 278,
   ":": 333,
   ";": 333,
   "?": 611,
   "@": 975,
+  "[": 333,
+  "]": 333,
+  "^": 584,
+  "{": 389,
+  "|": 280,
+  "}": 389,
   A: 722,
   B: 722,
   C: 722,
