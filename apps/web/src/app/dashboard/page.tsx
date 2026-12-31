@@ -329,6 +329,9 @@ export default function DashboardPage() {
           <div className="grid gap-4">
             {repositories.map((repo) => {
               const audits = auditsByRepo[repo.id] ?? [];
+              const completedAudits = audits.filter(
+                (audit) => audit.status === "completed",
+              );
               const latestAudit = audits[0] ?? null;
               const isTriggering = scanningRepoId === repo.id;
               const scanError = scanErrorByRepo[repo.id];
@@ -434,7 +437,7 @@ export default function DashboardPage() {
                       <span>No security scans run yet.</span>
                     )}
 
-                    <div className="flex items-center gap-3">
+                    <div className="flex flex-wrap items-center gap-3">
                       {audits.slice(1, 3).map((older) => (
                         <Link
                           key={older.id}
@@ -444,6 +447,14 @@ export default function DashboardPage() {
                           {formatTimestamp(older.createdAt)}
                         </Link>
                       ))}
+                      {completedAudits.length >= 2 ? (
+                        <Link
+                          href={`/repositories/${encodeURIComponent(repo.id)}/compare?base=${encodeURIComponent(completedAudits[1].id)}&head=${encodeURIComponent(completedAudits[0].id)}`}
+                          className="inline-flex items-center rounded-md border border-slate-700 bg-slate-900 px-3 py-1 text-xs font-medium text-slate-200 transition hover:border-emerald-500/60 hover:text-emerald-300"
+                        >
+                          Compare Scans
+                        </Link>
+                      ) : null}
                       {latestAudit ? (
                         <Link
                           href={`/audits/${latestAudit.id}`}

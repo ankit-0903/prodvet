@@ -363,6 +363,12 @@ export default function AuditDetailPage() {
           <div className="flex flex-wrap items-center gap-2.5">
             {auditRun.status === "completed" ? (
               <>
+                <Link
+                  href={`/repositories/${encodeURIComponent(auditRun.repositoryId)}/compare?head=${encodeURIComponent(auditRun.id)}`}
+                  className="rounded-lg border border-slate-700 bg-slate-900 px-3.5 py-2 text-xs font-medium text-slate-200 transition hover:border-emerald-500/60 hover:text-emerald-300"
+                >
+                  Compare Scans
+                </Link>
                 <button
                   type="button"
                   disabled={exportingFormat !== null}

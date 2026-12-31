@@ -14,6 +14,7 @@ import {
   findAuditRunByIdForUser,
   listAuditRunsByRepositoryForUser,
   markAuditRunFailed,
+  type AuditRunRecord,
 } from "../repositories/auditRunsRepo.js";
 import {
   computeAuditScoreProjection,
@@ -23,6 +24,7 @@ import {
   updateFindingStatusForUser,
 } from "../repositories/findingsRepo.js";
 import { findRepositoryByIdForUser } from "../repositories/repositoriesRepo.js";
+import { compareAuditRuns } from "../services/auditComparison.js";
 import type { AuditJobQueue } from "../services/auditQueue.js";
 import {
   buildAuditPdfReport,
@@ -63,6 +65,27 @@ const exportReportFormatSchema = z
   .enum(["markdown", "md", "pdf"])
   .optional()
   .default("markdown");
+
+const compareAuditsQuerySchema = z.object({
+  base: resourceIdSchema,
+  head: resourceIdSchema,
+});
+
+function toPlainAuditRun(audit: AuditRunRecord): AuditRunRecord {
+  return {
+    id: audit.id,
+    repositoryId: audit.repositoryId,
+    triggeredBy: audit.triggeredBy,
+    commitSha: audit.commitSha,
+    status: audit.status,
+    riskScore: audit.riskScore,
+    verdict: audit.verdict,
+    summary: audit.summary,
+    startedAt: audit.startedAt,
+    completedAt: audit.completedAt,
+    createdAt: audit.createdAt,
+  };
+}
 
 function isInvalidUuidDatabaseError(err: unknown): boolean {
   return (
@@ -268,6 +291,124 @@ export function createAuditsRouter(env: Env, deps: AuditsRouterDeps = {}): Route
           limit,
         );
         res.status(200).json({ repository, audits });
+      } catch (err) {
+        if (isInvalidUuidDatabaseError(err)) {
+          sendInvalidId(res);
+          return;
+        }
+        next(err);
+      }
+    },
+  );
+
+  router.get(
+    "/repositories/:id/compare",
+    ...routeMiddleware,
+    async (req: AuthenticatedRequest, res, next) => {
+      if (!requireDatabase(deps, res)) {
+        return;
+      }
+
+      const parsedRepoId = resourceIdSchema.safeParse(req.params.id);
+      if (!parsedRepoId.success) {
+        sendInvalidId(res);
+        return;
+      }
+
+      const parsedQuery = compareAuditsQuerySchema.safeParse(req.query);
+      if (!parsedQuery.success) {
+        res.status(400).json({
+          error: "invalid_request",
+          message:
+            parsedQuery.error.issues[0]?.message ??
+            "Both base and head audit IDs are required",
+        });
+        return;
+      }
+
+      try {
+        const repository = await findRepositoryByIdForUser(
+          deps.db,
+          parsedRepoId.data,
+          req.user!.id,
+        );
+        if (!repository) {
+          res.status(404).json({
+            error: "repository_not_found",
+            message: "Repository not found",
+          });
+          return;
+        }
+
+        const [baseAudit, headAudit] = await Promise.all([
+          findAuditRunByIdForUser(deps.db, parsedQuery.data.base, req.user!.id),
+          findAuditRunByIdForUser(deps.db, parsedQuery.data.head, req.user!.id),
+        ]);
+
+        if (!baseAudit) {
+          res.status(404).json({
+            error: "audit_not_found",
+            message: "Base audit run not found",
+          });
+          return;
+        }
+
+        if (!headAudit) {
+          res.status(404).json({
+            error: "audit_not_found",
+            message: "Head audit run not found",
+          });
+          return;
+        }
+
+        if (
+          baseAudit.repositoryId !== repository.id ||
+          headAudit.repositoryId !== repository.id
+        ) {
+          res.status(400).json({
+            error: "audit_repository_mismatch",
+            message: "Both audit runs must belong to the requested repository",
+          });
+          return;
+        }
+
+        if (baseAudit.status !== "completed" || headAudit.status !== "completed") {
+          res.status(409).json({
+            error: "audit_not_completed",
+            message: "Audit comparison is only available after both runs complete",
+          });
+          return;
+        }
+
+        const [baseFindings, headFindings] = await Promise.all([
+          listFindingsByAuditRunForUser(deps.db, baseAudit.id, req.user!.id),
+          listFindingsByAuditRunForUser(deps.db, headAudit.id, req.user!.id),
+        ]);
+
+        const comparison = compareAuditRuns({
+          repository,
+          baseAudit: toPlainAuditRun(baseAudit),
+          baseFindings,
+          headAudit: toPlainAuditRun(headAudit),
+          headFindings,
+        });
+
+        try {
+          await recordAuditLog(deps.db, {
+            actorUserId: req.user!.id,
+            action: "audit.compared",
+            resourceType: "repository",
+            resourceId: repository.id,
+            metadata: {
+              baseAuditId: baseAudit.id,
+              headAuditId: headAudit.id,
+            },
+          });
+        } catch {
+          // Keep comparison response intact if audit log insertion fails.
+        }
+
+        res.status(200).json(comparison);
       } catch (err) {
         if (isInvalidUuidDatabaseError(err)) {
           sendInvalidId(res);
