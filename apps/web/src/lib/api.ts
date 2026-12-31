@@ -105,6 +105,55 @@ export interface AuditDetailResponse {
   scoreProjection: AuditScoreProjection | null;
 }
 
+export type ComparisonDirection = "improved" | "regressed" | "unchanged";
+
+export interface AuditComparisonUnchangedItem {
+  base: FindingItem;
+  head: FindingItem;
+}
+
+export interface VerdictTransition {
+  from: AuditVerdict | null;
+  to: AuditVerdict | null;
+  direction: ComparisonDirection;
+}
+
+export interface CategoryDeltaItem {
+  category: FindingCategory;
+  baseRiskScore: number;
+  headRiskScore: number;
+  riskScoreDelta: number;
+  baseFindingCount: number;
+  headFindingCount: number;
+  findingCountDelta: number;
+  baseStatus: CategoryScoreStatus;
+  headStatus: CategoryScoreStatus;
+}
+
+export interface AuditComparisonSummary {
+  baseRiskScore: number;
+  headRiskScore: number;
+  riskScoreDelta: number;
+  verdictTransition: VerdictTransition;
+  resolvedCount: number;
+  newCount: number;
+  unchangedCount: number;
+  baseSeverityBreakdown: FindingSeverityBreakdown;
+  headSeverityBreakdown: FindingSeverityBreakdown;
+  severityDelta: FindingSeverityBreakdown;
+  categoryDeltas: CategoryDeltaItem[];
+}
+
+export interface AuditComparisonResponse {
+  repository: RepositoryItem;
+  baseAudit: AuditRunItem;
+  headAudit: AuditRunItem;
+  summary: AuditComparisonSummary;
+  resolved: FindingItem[];
+  new: FindingItem[];
+  unchanged: AuditComparisonUnchangedItem[];
+}
+
 export class ApiError extends Error {
   public readonly status: number;
   public readonly code: string;
@@ -353,4 +402,29 @@ export async function downloadScanReport(
   } finally {
     URL.revokeObjectURL(objectUrl);
   }
+}
+
+/**
+ * Compare two completed audit runs for a repository across commits.
+ */
+export async function compareRepositoryAudits(
+  repositoryId: string,
+  baseAuditId: string,
+  headAuditId: string,
+): Promise<AuditComparisonResponse> {
+  const params = new URLSearchParams({
+    base: baseAuditId,
+    head: headAuditId,
+  });
+  const response = await fetch(
+    `${API_BASE_URL}/api/repositories/${encodeURIComponent(repositoryId)}/compare?${params.toString()}`,
+    {
+      method: "GET",
+      credentials: "include",
+    },
+  );
+  if (!response.ok) {
+    throw await parseError(response);
+  }
+  return (await response.json()) as AuditComparisonResponse;
 }
