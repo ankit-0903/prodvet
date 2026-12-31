@@ -160,7 +160,7 @@ describe("reportExport", () => {
     });
   });
 
-  it("escapes backslashes, pipes, backticks, and heading injections while preserving fenced code blocks in Markdown reports", () => {
+  it("escapes backslashes, pipes, backticks, HTML starts, and heading injections while preserving fenced code blocks in Markdown reports", () => {
     const auditRun = makeSampleAuditRun({
       repositoryOwner: "ankit\\pipe|owner",
       repositoryDefaultBranch: "main\\|branch",
@@ -171,9 +171,9 @@ describe("reportExport", () => {
         title: "Bad finding\n## Injected Finding Heading",
         filePath: "src/a`b\n\n## FakeFileHeading.py",
         description:
-          "# Injected Description Heading\nActual issue details.\n```python\n# Unclosed fence heading",
+          "# Injected Description Heading\n<!-- Unclosed HTML comment\nActual issue details.\n```python\n# Unclosed fence heading",
         remediation:
-          "```python\n# Apply fix inside fence\n> Keep quote inside fence\n```\n### Injected Remediation Heading\nBind parameters.",
+          "```python\n# Apply fix inside fence\n<!-- Keep HTML inside fence -->\n> Keep quote inside fence\n```\n### Injected Remediation Heading\nBind parameters.",
       }),
     ];
 
@@ -196,8 +196,9 @@ describe("reportExport", () => {
     expect(markdown).toContain("`main\\|branch`");
     expect(markdown).toContain("``src/a`b\\n\\n## FakeFileHeading.py:13``");
     expect(markdown).toContain("- Rationale \\#\\# Injected Rationale Heading");
+    expect(markdown).toContain("\\<!-- Unclosed HTML comment");
     expect(markdown).toContain(
-      "```python\n# Apply fix inside fence\n> Keep quote inside fence\n```",
+      "```python\n# Apply fix inside fence\n<!-- Keep HTML inside fence -->\n> Keep quote inside fence\n```",
     );
     expect(markdown).toContain("\\### Injected Remediation Heading");
     expect(markdown).toContain("\\# Unclosed fence heading");
@@ -210,6 +211,7 @@ describe("reportExport", () => {
       summary: "Paragraph one.\nParagraph two.",
     });
     const wideToken = "m".repeat(76);
+    const caretToken = "^".repeat(81);
     const findings: FindingRecord[] = [
       makeFinding(1, {
         title: `Bold heading: with; questions? ${"W".repeat(42)}`,
@@ -217,6 +219,7 @@ describe("reportExport", () => {
         remediation: "Bind parameters.\nPass arguments.",
       }),
       makeFinding(2, {
+        title: `Route ${"^".repeat(120)} "[{|}]"`,
         filePath: "src/授权.py",
         description: `Wide token ${wideToken} should wrap inside margins.`,
       }),
@@ -237,6 +240,7 @@ describe("reportExport", () => {
     expect(raw).toContain("\\\\u6388\\\\u6743");
     expect(raw).not.toContain("src/??.py");
     expect(raw).not.toContain(wideToken);
+    expect(raw).not.toContain(caretToken);
 
     const tjLines = Array.from(
       raw.matchAll(/^BT \/F(\d+) ([0-9.]+) Tf 1 0 0 1 48 [0-9.]+ Tm \((.*)\) Tj ET$/gm),
