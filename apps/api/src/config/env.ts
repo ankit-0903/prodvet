@@ -35,6 +35,7 @@ const envSchema = z
       .string()
       .url()
       .default("http://localhost:4000/api/auth/github/callback"),
+    GITHUB_WEBHOOK_SECRET: z.string().optional().default(""),
   })
   .transform((data, ctx) => {
     if (data.NODE_ENV === "production") {
