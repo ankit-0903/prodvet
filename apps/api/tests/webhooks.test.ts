@@ -314,6 +314,38 @@ describe("formatPrAuditComment & GitHubPrCommentClient", () => {
     expect(comment).not.toMatch(/^## Injected Heading/m);
   });
 
+  it("preserves full filename and line number when redacting paths longer than 500 characters", () => {
+    const deepDir = "nested-dir/".repeat(52);
+    const longPath = `packages/${deepDir}ghp_longPathSecret123456/settings.py`;
+    expect(longPath.length).toBeGreaterThan(550);
+
+    const comment = formatPrAuditComment({
+      auditRunId: "audit-long-path",
+      repositoryOwner: "ankit-0903",
+      repositoryName: "prodvet",
+      commitSha: null,
+      riskScore: 30,
+      verdict: "fix_required",
+      summary: "Scanned repository.",
+      findings: [
+        {
+          ruleId: "CFG_SECRET_PATH",
+          category: "secrets",
+          severity: "high",
+          title: "Secret-like directory name",
+          description: "Path check",
+          filePath: longPath,
+          lineNumber: 12,
+          evidenceRedacted: null,
+          remediation: "Rename directory",
+        },
+      ],
+    });
+
+    expect(comment).toContain("[REDACTED]/settings.py:12");
+    expect(comment).not.toContain("ghp_longPathSecret123456");
+  });
+
   it("rejects invalid repository identifiers before issuing network requests", async () => {
     const client = createGitHubPrCommentClient();
     await expect(
