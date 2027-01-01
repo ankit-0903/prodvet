@@ -6,6 +6,7 @@ import { loadEnv } from "../src/config/env.js";
 import type { QueryExecutor } from "../src/db/pool.js";
 import { verifyGitHubWebhookSignature } from "../src/routes/webhooks.js";
 import type { AuditJobPayload, AuditJobQueue } from "../src/services/auditQueue.js";
+import { createGitHubOAuthClient } from "../src/services/githubOAuth.js";
 import {
   createGitHubPrCommentClient,
   formatPrAuditComment,
@@ -287,7 +288,7 @@ describe("formatPrAuditComment & GitHubPrCommentClient", () => {
           severity: "critical",
           title: "Leaked ghp_1234567890abcdef1234 token",
           description: "Hardcoded credential",
-          filePath: "src/a`b.ts",
+          filePath: "src/a`b/ghp_pathSecretToken123456.ts",
           lineNumber: 12,
           evidenceRedacted: 'TOKEN="RAW_DO_NOT_EMIT_IN_COMMENT"',
           remediation: "Move to env var",
@@ -302,7 +303,8 @@ describe("formatPrAuditComment & GitHubPrCommentClient", () => {
     expect(comment).toContain("| 1 | 0 | 1 | 0 | 2 |");
     expect(comment).toContain("Top Findings (1 of 2)");
     expect(comment).toContain("**[CRITICAL]**");
-    expect(comment).toContain("``src/a`b.ts:12``");
+    expect(comment).toContain("``src/a`b/[REDACTED].ts:12``");
+    expect(comment).not.toContain("ghp_pathSecretToken123456");
     expect(comment).toContain("...and 1 additional finding(s)");
     expect(comment).toContain("https://prodvet.example.com/audits/audit-123");
     expect(comment).not.toContain("ghp_secretTokenValue123456");
@@ -494,6 +496,35 @@ describe("POST /api/webhooks/github", () => {
     expect(auditRuns[0]?.summary).toContain("[REDACTED]");
     expect(auditRuns[0]?.summary).not.toContain(TEST_WEBHOOK_SECRET);
   });
+
+  it("preserves leading and trailing whitespace in GITHUB_WEBHOOK_SECRET", async () => {
+    const paddedSecret = "  padded-webhook-secret  ";
+    const env = createTestEnv(paddedSecret);
+    const { db } = createInMemoryWebhookDb(env.TOKEN_ENCRYPTION_KEY);
+    const app = createApp(env, { db, auditQueue: createMemoryQueue() });
+
+    const pingBody = JSON.stringify({ zen: "Keep whitespace intact." });
+    const res = await request(app)
+      .post("/api/webhooks/github")
+      .set("Content-Type", "application/json")
+      .set("X-GitHub-Event", "ping")
+      .set("X-Hub-Signature-256", signPayload(pingBody, paddedSecret))
+      .send(pingBody);
+
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe("ok");
+  });
+});
+
+describe("GitHub OAuth scopes for PR comments", () => {
+  it("requests repo scope so connected tokens can post PR comments", () => {
+    const oauthClient = createGitHubOAuthClient(createTestEnv());
+    const authUrl = new URL(oauthClient.buildAuthorizeUrl("state-123"));
+    const scopes = (authUrl.searchParams.get("scope") ?? "").split(/\s+/);
+    expect(scopes).toContain("read:user");
+    expect(scopes).toContain("user:email");
+    expect(scopes).toContain("repo");
+  });
 });
 
 describe("processAuditJob PR comment delivery", () => {
@@ -639,5 +670,68 @@ describe("processAuditJob PR comment delivery", () => {
     expect(JSON.stringify(commentFailLog?.metadata)).not.toContain(
       "gho_super_secret_oauth_token_9999",
     );
+
+    // Verify mutable ref (refs/pull/44/head) does not fall back to stale prComment.commitSha when scanner omits commitSha
+    auditRuns.push({
+      id: "audit-pr-3",
+      repository_id: "repo-1",
+      triggered_by: "user-1",
+      commit_sha: null,
+      status: "queued",
+      risk_score: null,
+      verdict: null,
+      summary: null,
+      started_at: null,
+      completed_at: null,
+      created_at: new Date(),
+    });
+    const mutableComments: string[] = [];
+    const mutableCommentClient: GitHubPrCommentClient = {
+      postPullRequestComment: async (input) => {
+        mutableComments.push(input.body);
+        return {
+          id: 902,
+          htmlUrl: "https://github.com/ankit-0903/prodvet/pull/44#issuecomment-902",
+        };
+      },
+    };
+    const mutableScannerClient: ScannerClient = {
+      scanRepository: async () => ({
+        owner: "ankit-0903",
+        repo: "prodvet",
+        ref: "refs/pull/44/head",
+        commitSha: null,
+        filesScanned: 4,
+        riskScore: 0,
+        verdict: "production_ready",
+        summary: "Clean scan",
+        findings: [],
+      }),
+    };
+
+    const mutableOutcome = await processAuditJob(
+      {
+        db,
+        scannerClient: mutableScannerClient,
+        tokenEncryptionKey: env.TOKEN_ENCRYPTION_KEY,
+        prCommentClient: mutableCommentClient,
+      },
+      {
+        auditRunId: "audit-pr-3",
+        repositoryId: "repo-1",
+        userId: "user-1",
+        ref: "refs/pull/44/head",
+        prComment: {
+          owner: "ankit-0903",
+          repo: "prodvet",
+          pullNumber: 44,
+          commitSha: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        },
+      },
+    );
+
+    expect(mutableOutcome).toEqual({ status: "completed", findingCount: 0 });
+    expect(mutableComments[0]).toContain("**Commit:** N/A");
+    expect(mutableComments[0]).not.toContain("deadbeef");
   });
 });
