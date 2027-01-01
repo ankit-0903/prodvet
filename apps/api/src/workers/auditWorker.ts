@@ -140,11 +140,17 @@ export async function processAuditJob(
         );
       } else {
         try {
+          const resolvedCommitSha =
+            scanResult.commitSha ??
+            (job.prComment.commitSha &&
+            job.ref.toLowerCase() === job.prComment.commitSha.toLowerCase()
+              ? job.prComment.commitSha
+              : null);
           const body = formatPrAuditComment({
             auditRunId: job.auditRunId,
             repositoryOwner: repository.owner,
             repositoryName: repository.name,
-            commitSha: scanResult.commitSha ?? job.prComment.commitSha ?? null,
+            commitSha: resolvedCommitSha,
             riskScore: scanResult.riskScore,
             verdict: scanResult.verdict,
             summary: scanResult.summary,

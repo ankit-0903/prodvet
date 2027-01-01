@@ -106,7 +106,9 @@ function scrubText(text: string): string {
   if (!text.trim()) {
     return "";
   }
-  return sanitizeDiagnosticMessage(text);
+  return sanitizeDiagnosticMessage(text)
+    .replace(/\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
+    .replace(/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED]");
 }
 
 /**
@@ -164,8 +166,9 @@ export function formatPrAuditComment(input: FormatPrAuditCommentInput): string {
           ? `${finding.filePath}:${finding.lineNumber}`
           : finding.filePath;
       const safeTitle = scrubText(finding.title) || finding.ruleId;
+      const safeLocation = scrubText(location) || "unknown";
       lines.push(
-        `${idx + 1}. **[${finding.severity.toUpperCase()}]** ${escapeMarkdownSingleLine(safeTitle)} (${inlineCodeSpan(finding.ruleId)} · ${inlineCodeSpan(location)})`,
+        `${idx + 1}. **[${finding.severity.toUpperCase()}]** ${escapeMarkdownSingleLine(safeTitle)} (${inlineCodeSpan(finding.ruleId)} · ${inlineCodeSpan(safeLocation)})`,
       );
     });
     if (sortedFindings.length > topFindings.length) {

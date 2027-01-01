@@ -42,7 +42,7 @@ export function createGitHubOAuthClient(env: Env): GitHubOAuthClient {
       const url = new URL("https://github.com/login/oauth/authorize");
       url.searchParams.set("client_id", env.GITHUB_CLIENT_ID);
       url.searchParams.set("redirect_uri", env.GITHUB_CALLBACK_URL);
-      url.searchParams.set("scope", "read:user user:email");
+      url.searchParams.set("scope", "read:user user:email repo");
       url.searchParams.set("state", state);
       return url.toString();
     },

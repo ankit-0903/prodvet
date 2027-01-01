@@ -93,7 +93,7 @@ export function createWebhooksRouter(env: Env, deps: WebhooksRouterDeps = {}): R
     "/github",
     webhookRateLimiter,
     async (req: RawBodyRequest, res: Response, next) => {
-      const secret = env.GITHUB_WEBHOOK_SECRET.trim();
+      const secret = env.GITHUB_WEBHOOK_SECRET;
       if (!secret) {
         res.status(503).json({
           error: "webhook_unconfigured",
