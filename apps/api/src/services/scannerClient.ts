@@ -78,10 +78,9 @@ export interface ScannerClient {
 }
 
 /**
- * Scrub credentials and secret tokens from diagnostic messages before storing
- * or logging them.
+ * Scrub credential patterns and explicit secret values from text without truncating.
  */
-export function sanitizeDiagnosticMessage(
+export function redactSensitiveTokens(
   raw: string,
   secretsToScrub: readonly (string | null | undefined)[] = [],
 ): string {
@@ -92,12 +91,26 @@ export function sanitizeDiagnosticMessage(
     }
   }
 
-  clean = clean
+  return clean
     .replace(/https?:\/\/[^/\s:@]+:[^/\s@]+@/gi, "https://[REDACTED]@")
     .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{10,}\b/g, "[REDACTED]")
+    .replace(/\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
+    .replace(/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED]")
     .replace(/\bBearer\s+[A-Za-z0-9._-]{8,}\b/gi, "Bearer [REDACTED]");
+}
 
-  return clean.trim().slice(0, 500) || "Scanner execution failed";
+/**
+ * Scrub credentials and secret tokens from diagnostic messages before storing
+ * or logging them.
+ */
+export function sanitizeDiagnosticMessage(
+  raw: string,
+  secretsToScrub: readonly (string | null | undefined)[] = [],
+): string {
+  return (
+    redactSensitiveTokens(raw, secretsToScrub).trim().slice(0, 500) ||
+    "Scanner execution failed"
+  );
 }
 
 /**

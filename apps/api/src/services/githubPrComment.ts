@@ -5,7 +5,7 @@ import {
   type CreateFindingInput,
   type FindingSeverity,
 } from "../repositories/findingsRepo.js";
-import { sanitizeDiagnosticMessage } from "./scannerClient.js";
+import { redactSensitiveTokens } from "./scannerClient.js";
 
 export interface GitHubPrCommentTarget {
   owner: string;
@@ -103,12 +103,7 @@ function buildAuditReportUrl(
 }
 
 function scrubText(text: string): string {
-  if (!text.trim()) {
-    return "";
-  }
-  return sanitizeDiagnosticMessage(text)
-    .replace(/\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
-    .replace(/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED]");
+  return redactSensitiveTokens(text).trim();
 }
 
 /**
