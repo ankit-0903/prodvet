@@ -10,6 +10,10 @@ import { findRepositoryByIdForUser } from "../repositories/repositoriesRepo.js";
 import { findEncryptedGitHubTokenByUserId } from "../repositories/usersRepo.js";
 import type { AuditJobPayload, AuditJobQueue } from "../services/auditQueue.js";
 import {
+  formatPrAuditComment,
+  type GitHubPrCommentClient,
+} from "../services/githubPrComment.js";
+import {
   sanitizeDiagnosticMessage,
   type ScannerClient,
 } from "../services/scannerClient.js";
@@ -20,6 +24,8 @@ export interface AuditWorkerDeps {
   queue: AuditJobQueue;
   scannerClient: ScannerClient;
   tokenEncryptionKey: string;
+  prCommentClient?: GitHubPrCommentClient;
+  appWebUrl?: string;
   dequeueTimeoutSeconds?: number;
   idleSleepMs?: number;
   errorBackoffMs?: number;
@@ -62,7 +68,10 @@ async function bestEffortAuditLog(
  * Execute a single queued audit job end-to-end and persist its outcome.
  */
 export async function processAuditJob(
-  deps: Pick<AuditWorkerDeps, "db" | "scannerClient" | "tokenEncryptionKey">,
+  deps: Pick<
+    AuditWorkerDeps,
+    "db" | "scannerClient" | "tokenEncryptionKey" | "prCommentClient" | "appWebUrl"
+  >,
   job: AuditJobPayload,
 ): Promise<AuditJobOutcome> {
   const repository = await findRepositoryByIdForUser(
@@ -115,6 +124,70 @@ export async function processAuditJob(
       verdict: scanResult.verdict,
       findingCount: scanResult.findings.length,
     });
+
+    if (job.prComment && deps.prCommentClient) {
+      if (!githubToken) {
+        await bestEffortAuditLog(
+          deps.db,
+          job.userId,
+          "pr_comment.skipped",
+          job.auditRunId,
+          {
+            repositoryId: repository.id,
+            pullNumber: job.prComment.pullNumber,
+            reason: "Missing GitHub access token",
+          },
+        );
+      } else {
+        try {
+          const body = formatPrAuditComment({
+            auditRunId: job.auditRunId,
+            repositoryOwner: repository.owner,
+            repositoryName: repository.name,
+            commitSha: scanResult.commitSha ?? job.prComment.commitSha ?? null,
+            riskScore: scanResult.riskScore,
+            verdict: scanResult.verdict,
+            summary: scanResult.summary,
+            findings: scanResult.findings,
+            appWebUrl: deps.appWebUrl,
+          });
+          const posted = await deps.prCommentClient.postPullRequestComment({
+            owner: job.prComment.owner,
+            repo: job.prComment.repo,
+            pullNumber: job.prComment.pullNumber,
+            body,
+            githubToken,
+          });
+          await bestEffortAuditLog(
+            deps.db,
+            job.userId,
+            "pr_comment.posted",
+            job.auditRunId,
+            {
+              repositoryId: repository.id,
+              pullNumber: job.prComment.pullNumber,
+              commentId: posted.id,
+            },
+          );
+        } catch (commentErr) {
+          const safeCommentError = sanitizeDiagnosticMessage(
+            commentErr instanceof Error ? commentErr.message : "PR comment failed",
+            [githubToken, encryptedToken, deps.tokenEncryptionKey],
+          );
+          await bestEffortAuditLog(
+            deps.db,
+            job.userId,
+            "pr_comment.failed",
+            job.auditRunId,
+            {
+              repositoryId: repository.id,
+              pullNumber: job.prComment.pullNumber,
+              reason: safeCommentError,
+            },
+          );
+        }
+      }
+    }
 
     return { status: "completed", findingCount: scanResult.findings.length };
   } catch (err) {

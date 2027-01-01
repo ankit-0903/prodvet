@@ -3,11 +3,21 @@ import type { RedisQueueClient } from "../db/redis.js";
 
 export const DEFAULT_AUDIT_QUEUE_KEY = "prodvet:queue:audits";
 
+export const prCommentTargetSchema = z.object({
+  owner: z.string().trim().min(1).max(39),
+  repo: z.string().trim().min(1).max(100),
+  pullNumber: z.number().int().positive(),
+  commitSha: z.string().trim().min(1).max(64).optional(),
+});
+
+export type PrCommentTarget = z.infer<typeof prCommentTargetSchema>;
+
 export const auditJobSchema = z.object({
   auditRunId: z.string().trim().min(1).max(128),
   repositoryId: z.string().trim().min(1).max(128),
   userId: z.string().trim().min(1).max(128),
   ref: z.string().trim().min(1).max(100),
+  prComment: prCommentTargetSchema.optional(),
 });
 
 export type AuditJobPayload = z.infer<typeof auditJobSchema>;
