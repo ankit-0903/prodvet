@@ -85,8 +85,19 @@ export function createWebhooksRouter(env: Env, deps: WebhooksRouterDeps = {}): R
     redis: deps.redis,
     prefix: "prodvet:rl:webhooks:",
     windowMs: 15 * 60 * 1000,
-    limit: 120,
-    message: "Too many webhook requests, please try again later.",
+    limit: 60,
+    message: "Too many invalid webhook requests, please try again later.",
+    skip: (req) => {
+      const configuredSecret = env.GITHUB_WEBHOOK_SECRET;
+      if (!configuredSecret) {
+        return false;
+      }
+      return verifyGitHubWebhookSignature(
+        (req as RawBodyRequest).rawBody,
+        req.get("x-hub-signature-256"),
+        configuredSecret,
+      );
+    },
   });
 
   router.post(
@@ -206,8 +217,7 @@ export function createWebhooksRouter(env: Env, deps: WebhooksRouterDeps = {}): R
 
         const auditRunIds: string[] = [];
 
-        for (let i = 0; i < connectedRepos.length; i += 1) {
-          const targetRepo = connectedRepos[i]!;
+        for (const targetRepo of connectedRepos) {
           const auditRun = await createQueuedAuditRun(deps.db, {
             repositoryId: targetRepo.id,
             triggeredBy: targetRepo.userId,
@@ -219,15 +229,12 @@ export function createWebhooksRouter(env: Env, deps: WebhooksRouterDeps = {}): R
               repositoryId: targetRepo.id,
               userId: targetRepo.userId,
               ref: scanRef,
-              prComment:
-                i === 0
-                  ? {
-                      owner: targetRepo.owner,
-                      repo: targetRepo.name,
-                      pullNumber: pr.number,
-                      commitSha: pr.head.sha,
-                    }
-                  : undefined,
+              prComment: {
+                owner: targetRepo.owner,
+                repo: targetRepo.name,
+                pullNumber: pr.number,
+                commitSha: pr.head.sha,
+              },
             });
           } catch (queueErr) {
             const safeError = sanitizeDiagnosticMessage(

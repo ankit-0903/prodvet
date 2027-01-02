@@ -12,6 +12,7 @@ import type { AuditJobPayload, AuditJobQueue } from "../services/auditQueue.js";
 import {
   formatPrAuditComment,
   type GitHubPrCommentClient,
+  type PrCommentClaimStore,
 } from "../services/githubPrComment.js";
 import {
   sanitizeDiagnosticMessage,
@@ -25,6 +26,7 @@ export interface AuditWorkerDeps {
   scannerClient: ScannerClient;
   tokenEncryptionKey: string;
   prCommentClient?: GitHubPrCommentClient;
+  prCommentClaimStore?: PrCommentClaimStore;
   appWebUrl?: string;
   dequeueTimeoutSeconds?: number;
   idleSleepMs?: number;
@@ -70,7 +72,12 @@ async function bestEffortAuditLog(
 export async function processAuditJob(
   deps: Pick<
     AuditWorkerDeps,
-    "db" | "scannerClient" | "tokenEncryptionKey" | "prCommentClient" | "appWebUrl"
+    | "db"
+    | "scannerClient"
+    | "tokenEncryptionKey"
+    | "prCommentClient"
+    | "prCommentClaimStore"
+    | "appWebUrl"
   >,
   job: AuditJobPayload,
 ): Promise<AuditJobOutcome> {
@@ -139,43 +146,98 @@ export async function processAuditJob(
           },
         );
       } else {
+        const resolvedCommitSha =
+          scanResult.commitSha ??
+          (job.prComment.commitSha &&
+          job.ref.toLowerCase() === job.prComment.commitSha.toLowerCase()
+            ? job.prComment.commitSha
+            : null);
+        const claimCommitSegment = (
+          resolvedCommitSha ??
+          job.prComment.commitSha ??
+          job.auditRunId
+        ).toLowerCase();
+        const claimKey = `${job.prComment.owner.toLowerCase()}/${job.prComment.repo.toLowerCase()}#${job.prComment.pullNumber}@${claimCommitSegment}`;
+        let claimed = false;
+
         try {
-          const resolvedCommitSha =
-            scanResult.commitSha ??
-            (job.prComment.commitSha &&
-            job.ref.toLowerCase() === job.prComment.commitSha.toLowerCase()
-              ? job.prComment.commitSha
-              : null);
-          const body = formatPrAuditComment({
-            auditRunId: job.auditRunId,
-            repositoryOwner: repository.owner,
-            repositoryName: repository.name,
-            commitSha: resolvedCommitSha,
-            riskScore: scanResult.riskScore,
-            verdict: scanResult.verdict,
-            summary: scanResult.summary,
-            findings: scanResult.findings,
-            appWebUrl: deps.appWebUrl,
-          });
-          const posted = await deps.prCommentClient.postPullRequestComment({
+          const canWrite = await deps.prCommentClient.hasRepositoryWritePermission({
             owner: job.prComment.owner,
             repo: job.prComment.repo,
-            pullNumber: job.prComment.pullNumber,
-            body,
             githubToken,
           });
-          await bestEffortAuditLog(
-            deps.db,
-            job.userId,
-            "pr_comment.posted",
-            job.auditRunId,
-            {
-              repositoryId: repository.id,
-              pullNumber: job.prComment.pullNumber,
-              commentId: posted.id,
-            },
-          );
+          if (!canWrite) {
+            await bestEffortAuditLog(
+              deps.db,
+              job.userId,
+              "pr_comment.skipped",
+              job.auditRunId,
+              {
+                repositoryId: repository.id,
+                pullNumber: job.prComment.pullNumber,
+                reason: "User lacks repository write permission",
+              },
+            );
+          } else {
+            if (deps.prCommentClaimStore) {
+              claimed = await deps.prCommentClaimStore.tryClaim(claimKey, job.auditRunId);
+              if (!claimed) {
+                await bestEffortAuditLog(
+                  deps.db,
+                  job.userId,
+                  "pr_comment.skipped",
+                  job.auditRunId,
+                  {
+                    repositoryId: repository.id,
+                    pullNumber: job.prComment.pullNumber,
+                    reason: "PR comment already claimed for this commit",
+                  },
+                );
+              }
+            } else {
+              claimed = true;
+            }
+
+            if (claimed) {
+              const body = formatPrAuditComment({
+                auditRunId: job.auditRunId,
+                repositoryOwner: repository.owner,
+                repositoryName: repository.name,
+                commitSha: resolvedCommitSha,
+                riskScore: scanResult.riskScore,
+                verdict: scanResult.verdict,
+                summary: scanResult.summary,
+                findings: scanResult.findings,
+                appWebUrl: deps.appWebUrl,
+              });
+              const posted = await deps.prCommentClient.postPullRequestComment({
+                owner: job.prComment.owner,
+                repo: job.prComment.repo,
+                pullNumber: job.prComment.pullNumber,
+                body,
+                githubToken,
+              });
+              await bestEffortAuditLog(
+                deps.db,
+                job.userId,
+                "pr_comment.posted",
+                job.auditRunId,
+                {
+                  repositoryId: repository.id,
+                  pullNumber: job.prComment.pullNumber,
+                  commentId: posted.id,
+                },
+              );
+            }
+          }
         } catch (commentErr) {
+          if (claimed && deps.prCommentClaimStore) {
+            try {
+              await deps.prCommentClaimStore.release(claimKey, job.auditRunId);
+            } catch {
+              // Ignore claim release errors when recording comment failure.
+            }
+          }
           const safeCommentError = sanitizeDiagnosticMessage(
             commentErr instanceof Error ? commentErr.message : "PR comment failed",
             [githubToken, encryptedToken, deps.tokenEncryptionKey],

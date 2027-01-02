@@ -136,6 +136,7 @@ export interface CreateRateLimiterOptions {
   message?: string;
   now?: () => number;
   keyGenerator?: (req: Request) => string;
+  skip?: (req: Request) => boolean;
 }
 
 /**
@@ -162,6 +163,7 @@ export function createRateLimiter(
     passOnStoreError: true,
     store,
     keyGenerator: options.keyGenerator ?? keyByUserOrIp,
+    skip: options.skip,
     message: {
       error: "rate_limited",
       message: options.message ?? "Too many requests, please try again later.",

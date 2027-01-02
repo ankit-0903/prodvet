@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { RedisExecutor } from "../db/redis.js";
 import type { AuditVerdict } from "../repositories/auditRunsRepo.js";
 import {
   summarizeFindingSeverities,
@@ -13,6 +14,12 @@ export interface GitHubPrCommentTarget {
   pullNumber: number;
 }
 
+export interface CheckRepoPermissionInput {
+  owner: string;
+  repo: string;
+  githubToken: string;
+}
+
 export interface PostPullRequestCommentInput extends GitHubPrCommentTarget {
   body: string;
   githubToken: string;
@@ -24,9 +31,65 @@ export interface PostedPullRequestComment {
 }
 
 export interface GitHubPrCommentClient {
+  hasRepositoryWritePermission(input: CheckRepoPermissionInput): Promise<boolean>;
   postPullRequestComment(
     input: PostPullRequestCommentInput,
   ): Promise<PostedPullRequestComment>;
+}
+
+/**
+ * Atomic coordinator preventing duplicate PR comments across concurrent scans
+ * for the same repository, pull request, and commit.
+ */
+export interface PrCommentClaimStore {
+  tryClaim(claimKey: string, claimToken: string, ttlMs?: number): Promise<boolean>;
+  release(claimKey: string, claimToken: string): Promise<void>;
+}
+
+const CLAIM_SET_NX_LUA = `
+if redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', ARGV[2]) then
+  return 1
+end
+return 0
+`;
+
+const CLAIM_RELEASE_LUA = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+`;
+
+/**
+ * Redis-backed atomic claim store keyed on repository, PR number, and commit SHA.
+ */
+export class RedisPrCommentClaimStore implements PrCommentClaimStore {
+  private readonly redis: RedisExecutor;
+  private readonly prefix: string;
+
+  constructor(redis: RedisExecutor, prefix: string = "prodvet:pr-comment-claim:") {
+    this.redis = redis;
+    this.prefix = prefix;
+  }
+
+  async tryClaim(
+    claimKey: string,
+    claimToken: string,
+    ttlMs: number = 24 * 60 * 60 * 1000,
+  ): Promise<boolean> {
+    const result = await this.redis.eval(
+      CLAIM_SET_NX_LUA,
+      1,
+      `${this.prefix}${claimKey}`,
+      claimToken,
+      ttlMs,
+    );
+    return Number(result) === 1;
+  }
+
+  async release(claimKey: string, claimToken: string): Promise<void> {
+    await this.redis.eval(CLAIM_RELEASE_LUA, 1, `${this.prefix}${claimKey}`, claimToken);
+  }
 }
 
 export interface FormatPrAuditCommentInput {
@@ -62,6 +125,44 @@ const githubCommentResponseSchema = z.object({
   id: z.number().int().positive(),
   html_url: z.string().url(),
 });
+
+const githubRepoPermissionSchema = z.object({
+  permissions: z
+    .object({
+      push: z.boolean().optional(),
+      maintain: z.boolean().optional(),
+      admin: z.boolean().optional(),
+    })
+    .optional(),
+});
+
+function validateGitHubTarget(
+  rawOwner: string,
+  rawRepo: string,
+  githubToken: string,
+): { owner: string; repo: string } {
+  const owner = rawOwner.trim();
+  const repo = rawRepo.trim();
+  if (!SAFE_OWNER_RE.test(owner)) {
+    throw new Error("Invalid GitHub repository owner for PR comment");
+  }
+  if (!SAFE_REPO_RE.test(repo) || repo === "." || repo === "..") {
+    throw new Error("Invalid GitHub repository name for PR comment");
+  }
+  if (!githubToken.trim()) {
+    throw new Error("Missing GitHub access token for PR comment");
+  }
+  return { owner, repo };
+}
+
+function buildGitHubHeaders(githubToken: string): Record<string, string> {
+  return {
+    Accept: "application/vnd.github+json",
+    Authorization: `Bearer ${githubToken}`,
+    "User-Agent": "prodvet-api",
+    "X-GitHub-Api-Version": "2022-11-28",
+  };
+}
 
 function escapeMarkdownSingleLine(text: string): string {
   return text
@@ -183,37 +284,58 @@ export function formatPrAuditComment(input: FormatPrAuditCommentInput): string {
 }
 
 /**
- * Create a GitHub REST client for posting automated audit summary comments on PRs.
+ * Create a GitHub REST client for checking PR permissions and posting audit comments.
  */
 export function createGitHubPrCommentClient(): GitHubPrCommentClient {
   return {
+    async hasRepositoryWritePermission(
+      input: CheckRepoPermissionInput,
+    ): Promise<boolean> {
+      const { owner, repo } = validateGitHubTarget(
+        input.owner,
+        input.repo,
+        input.githubToken,
+      );
+      const url = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+      const response = await fetch(url, {
+        method: "GET",
+        headers: buildGitHubHeaders(input.githubToken),
+        signal: AbortSignal.timeout(10_000),
+      });
+
+      if (response.status === 401 || response.status === 403 || response.status === 404) {
+        return false;
+      }
+      if (!response.ok) {
+        throw new Error(`GitHub repository permission check failed (${response.status})`);
+      }
+
+      const parsed = githubRepoPermissionSchema.parse(await response.json());
+      return Boolean(
+        parsed.permissions?.push ||
+        parsed.permissions?.maintain ||
+        parsed.permissions?.admin,
+      );
+    },
+
     async postPullRequestComment(
       input: PostPullRequestCommentInput,
     ): Promise<PostedPullRequestComment> {
-      const owner = input.owner.trim();
-      const repo = input.repo.trim();
-      if (!SAFE_OWNER_RE.test(owner)) {
-        throw new Error("Invalid GitHub repository owner for PR comment");
-      }
-      if (!SAFE_REPO_RE.test(repo) || repo === "." || repo === "..") {
-        throw new Error("Invalid GitHub repository name for PR comment");
-      }
+      const { owner, repo } = validateGitHubTarget(
+        input.owner,
+        input.repo,
+        input.githubToken,
+      );
       if (!Number.isInteger(input.pullNumber) || input.pullNumber <= 0) {
         throw new Error("Invalid pull request number for PR comment");
-      }
-      if (!input.githubToken.trim()) {
-        throw new Error("Missing GitHub access token for PR comment");
       }
 
       const url = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${input.pullNumber}/comments`;
       const response = await fetch(url, {
         method: "POST",
         headers: {
-          Accept: "application/vnd.github+json",
-          Authorization: `Bearer ${input.githubToken}`,
+          ...buildGitHubHeaders(input.githubToken),
           "Content-Type": "application/json",
-          "User-Agent": "prodvet-api",
-          "X-GitHub-Api-Version": "2022-11-28",
         },
         body: JSON.stringify({ body: input.body }),
         signal: AbortSignal.timeout(10_000),

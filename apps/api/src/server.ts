@@ -3,7 +3,10 @@ import { loadEnv } from "./config/env.js";
 import { closePool, createPool } from "./db/pool.js";
 import { closeRedis, createRedisBlockingClient, createRedisClient } from "./db/redis.js";
 import { RedisAuditJobQueue } from "./services/auditQueue.js";
-import { createGitHubPrCommentClient } from "./services/githubPrComment.js";
+import {
+  createGitHubPrCommentClient,
+  RedisPrCommentClaimStore,
+} from "./services/githubPrComment.js";
 import { HttpScannerClient } from "./services/scannerClient.js";
 import { createAuditWorker } from "./workers/auditWorker.js";
 
@@ -22,6 +25,7 @@ const auditWorker = createAuditWorker({
   scannerClient,
   tokenEncryptionKey: env.TOKEN_ENCRYPTION_KEY,
   prCommentClient: createGitHubPrCommentClient(),
+  prCommentClaimStore: new RedisPrCommentClaimStore(redis),
   appWebUrl: env.APP_WEB_URL,
   onError: (err) => {
     console.error(
