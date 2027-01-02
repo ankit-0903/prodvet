@@ -9,6 +9,7 @@ import { checkRedisReady, type RedisExecutor } from "./db/redis.js";
 import { createAuditsRouter } from "./routes/audits.js";
 import { createAuthRouter } from "./routes/auth.js";
 import { createRepositoriesRouter } from "./routes/repositories.js";
+import { createWebhooksRouter, type RawBodyRequest } from "./routes/webhooks.js";
 import {
   isRedisQueueClient,
   RedisAuditJobQueue,
@@ -40,7 +41,14 @@ export function createApp(env: Env = loadEnv(), deps: AppDeps = {}) {
     }),
   );
   app.use(cookieParser(env.JWT_SECRET));
-  app.use(express.json({ limit: "1mb" }));
+  app.use(
+    express.json({
+      limit: "1mb",
+      verify: (req, _res, buf) => {
+        (req as RawBodyRequest).rawBody = buf;
+      },
+    }),
+  );
 
   const { invalidCsrfTokenError, generateCsrfToken, doubleCsrfProtection } = doubleCsrf({
     getSecret: () => env.JWT_SECRET,
@@ -117,6 +125,15 @@ export function createApp(env: Env = loadEnv(), deps: AppDeps = {}) {
   const auditQueue =
     deps.auditQueue ??
     (isRedisQueueClient(deps.redis) ? new RedisAuditJobQueue(deps.redis) : undefined);
+
+  app.use(
+    "/api/webhooks",
+    createWebhooksRouter(env, {
+      db: deps.db,
+      redis: deps.redis,
+      auditQueue,
+    }),
+  );
 
   app.use(
     "/api",

@@ -96,3 +96,21 @@ export async function findRepositoryByIdForUser(
   );
   return result.rows[0] ? toRepositoryRecord(result.rows[0]) : null;
 }
+
+/**
+ * Find all connected repository registrations matching an owner/name pair.
+ */
+export async function listRepositoriesByOwnerAndName(
+  db: QueryExecutor,
+  owner: string,
+  name: string,
+): Promise<RepositoryRecord[]> {
+  const result = await db.query<RepositoryRow>(
+    `SELECT ${REPO_COLUMNS}
+     FROM repositories
+     WHERE LOWER(owner) = LOWER($1) AND LOWER(name) = LOWER($2)
+     ORDER BY created_at DESC`,
+    [owner, name],
+  );
+  return result.rows.map(toRepositoryRecord);
+}
